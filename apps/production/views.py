@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Prefetch
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -9,8 +10,11 @@ from apps.common.audit import log_action
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
 from apps.inventory.units import UnitBook
+from apps.menu.models import MenuItem
 from apps.production.models import ProductionBatch, Recipe, RecipeIngredient
 from apps.production.services import complete_batch, record_balance_waste
+
+MAX_STEPS, MAX_STEP_LENGTH = 60, 1000
 
 COST_WRITE_FIELDS = (
     "electricity_cost",
@@ -88,8 +92,21 @@ class IngredientSerializer(serializers.ModelSerializer):
         return (qty * item.cost).quantize(Decimal("0.01"))
 
 
+class RecipeDishSerializer(serializers.Serializer):
+    """A menu dish made from the recipe, and how much of the recipe one dish uses."""
+
+    item = serializers.PrimaryKeyRelatedField(queryset=MenuItem.objects.filter(deleted_at__isnull=True))
+    portion = serializers.DecimalField(
+        max_digits=12, decimal_places=4, min_value=Decimal("0.0001"), required=False
+    )
+
+
 class RecipeSerializer(serializers.ModelSerializer):
     ingredients = IngredientSerializer(many=True, required=False)
+    # Sent whole: a dish left out is no longer made from this recipe.
+    dishes = RecipeDishSerializer(many=True, required=False, write_only=True)
+    # Finished food on hand, for a recipe prepared ahead.
+    ready_stock = serializers.SerializerMethodField()
     output_item_name = serializers.CharField(source="output_item.name", read_only=True, default=None)
     ingredient_cost = serializers.SerializerMethodField()
     overhead_cost = serializers.SerializerMethodField()
@@ -116,6 +133,8 @@ class RecipeSerializer(serializers.ModelSerializer):
             "prep_type",
             "output_item",
             "output_item_name",
+            "ready_stock",
+            "dishes",
             "electricity_cost",
             "gas_fuel_cost",
             "labor_cost",
@@ -144,6 +163,12 @@ class RecipeSerializer(serializers.ModelSerializer):
         if not request:
             return False
         return _membership_can(request, "recipe_costs", "Edit")
+
+    def get_ready_stock(self, obj):
+        item = obj.output_item
+        if obj.cooked_to_order or item is None:
+            return None
+        return {"quantity": item.quantity, "unit": item.unit.code}
 
     def get_can_view_costs(self, obj):
         return self._can_view()
@@ -196,6 +221,11 @@ class RecipeSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        data["dishes"] = [
+            {"item": str(dish.pk), "name": dish.name, "portion": dish.recipe_portion}
+            for dish in instance.menu_items.all()
+            if dish.deleted_at is None
+        ]
         if not self._can_view():
             for key in (
                 "electricity_cost",
@@ -216,6 +246,27 @@ class RecipeSerializer(serializers.ModelSerializer):
                 row["item_unit_cost"] = None
         return data
 
+    def validate_steps(self, steps):
+        if not isinstance(steps, list) or not all(isinstance(step, str) for step in steps):
+            raise serializers.ValidationError("Write each step as text")
+        steps = [step.strip() for step in steps if step.strip()]
+        if len(steps) > MAX_STEPS:
+            raise serializers.ValidationError(f"A recipe can have up to {MAX_STEPS} steps")
+        if any(len(step) > MAX_STEP_LENGTH for step in steps):
+            raise serializers.ValidationError(f"Keep each step under {MAX_STEP_LENGTH} letters")
+        return steps
+
+    def validate_dishes(self, rows):
+        request = self.context.get("request")
+        if request and not _membership_can(request, "menu", "Edit"):
+            raise serializers.ValidationError("Your role cannot change the menu, so it cannot connect dishes")
+        dishes = [row["item"] for row in rows]
+        if len(set(dishes)) != len(dishes):
+            raise serializers.ValidationError("Each dish can be listed once")
+        if combos := [dish.name for dish in dishes if dish.is_combo]:
+            raise serializers.ValidationError(f"{', '.join(combos)} is a combo. Connect the dishes inside it")
+        return rows
+
     def validate(self, attrs):
         request = self.context.get("request")
         touching_costs = any(f in attrs for f in COST_WRITE_FIELDS)
@@ -230,20 +281,52 @@ class RecipeSerializer(serializers.ModelSerializer):
         for row in ings:
             RecipeIngredient.objects.create(recipe=recipe, **row)
 
+    def _sync_dishes(self, recipe, rows):
+        """From now on a sale of these dishes takes its stock through this recipe."""
+        portions = {row["item"].pk: row.get("portion", Decimal("1")) for row in rows}
+        dishes = MenuItem.objects.select_for_update(of=("self",)).filter(restaurant=recipe.restaurant)
+        changed = {}
+        for dish in dishes.filter(recipe=recipe).exclude(pk__in=portions):
+            dish.recipe, dish.recipe_portion = None, Decimal("1")
+            dish.save(update_fields=["recipe", "recipe_portion", "updated_at"])
+            if dish.deleted_at is None:
+                changed[dish.name] = "no longer connected"
+        for dish in dishes.filter(pk__in=portions):
+            portion = portions[dish.pk]
+            if dish.recipe_id == recipe.pk and dish.recipe_portion == portion:
+                continue
+            dish.recipe, dish.recipe_portion = recipe, portion
+            # One source of stock for each dish, or a sale would take it twice.
+            dish.stock_item, dish.stock_qty, dish.stock_unit = None, Decimal("1"), ""
+            dish.save(
+                update_fields=["recipe", "recipe_portion", "stock_item", "stock_qty", "stock_unit", "updated_at"]
+            )
+            changed[dish.name] = f"uses {portion.normalize():f} {recipe.yield_unit}"
+        request = self.context.get("request")
+        if changed and request:
+            log_action(request, "recipe.dishes_connected", recipe, {"dishes": changed})
+            # The change to the recipe itself still gets its own entry.
+            getattr(request, "_request", request).activity_logged = False
+
+    @transaction.atomic
     def create(self, validated):
-        ings = validated.pop("ingredients", [])
+        ings, dishes = validated.pop("ingredients", []), validated.pop("dishes", None)
         recipe = Recipe.objects.create(**validated)
         self._sync_ingredients(recipe, ings)
+        if dishes:
+            self._sync_dishes(recipe, dishes)
         return recipe
 
+    @transaction.atomic
     def update(self, instance, validated):
-        ings = validated.pop("ingredients", None)
+        ings, dishes = validated.pop("ingredients", None), validated.pop("dishes", None)
         for k, v in validated.items():
             setattr(instance, k, v)
-        with transaction.atomic():
-            instance.save()
-            if ings is not None:
-                self._sync_ingredients(instance, ings)
+        instance.save()
+        if ings is not None:
+            self._sync_ingredients(instance, ings)
+        if dishes is not None:
+            self._sync_dishes(instance, dishes)
         # Forget the old ingredients and cost, so the reply shows the new ones.
         getattr(instance, "_prefetched_objects_cache", {}).clear()
         instance.__dict__.pop("_ingredient_cost_cache", None)
@@ -276,14 +359,22 @@ class BatchSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"detail": "This batch is completed and its stock is already posted"})
         if attrs.get("status") == ProductionBatch.Status.COMPLETED:
             raise serializers.ValidationError({"status": "Use Complete so that stock is updated"})
+        recipe = attrs.get("recipe")
+        if recipe and recipe.cooked_to_order:
+            # The sale takes the ingredients, so a batch would take them a second time.
+            raise serializers.ValidationError(
+                {"recipe": f"{recipe.name} is made to order, so each sale already takes its ingredients"}
+            )
         return attrs
 
 
 class RecipeViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "recipes"
-    queryset = Recipe.objects.select_related("output_item").prefetch_related(
-        "ingredients__inventory_item__unit", "ingredients__inventory_item__packs"
+    queryset = Recipe.objects.select_related("output_item__unit").prefetch_related(
+        "ingredients__inventory_item__unit",
+        "ingredients__inventory_item__packs",
+        Prefetch("menu_items", queryset=MenuItem.objects.order_by("name")),
     )
     serializer_class = RecipeSerializer
     search_fields = ["name"]

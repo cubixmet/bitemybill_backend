@@ -3,6 +3,7 @@
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.audit import log_action
 from apps.menu.models import MenuCategory, MenuItem
 from apps.menu.views import MenuCategorySerializer, PublicMenuItemSerializer
 from apps.orders.models import Order
@@ -77,6 +78,7 @@ class PartnerOrdersView(PartnerAPIMixin, APIView):
         data.setdefault("channel", Order.Channel.PWA)
         data.setdefault("order_type", Order.Type.DELIVERY)
         order = create_order(restaurant=r, user=None, data=data)
+        log_action(request, "order.placed_by_partner", order, {"total": order.total})
         return Response(OrderSerializer(order).data, status=201)
 
 

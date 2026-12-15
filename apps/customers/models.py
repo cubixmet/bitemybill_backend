@@ -31,6 +31,8 @@ class RestaurantCustomer(RestaurantOwnedModel):
     deleted_at = models.DateTimeField(null=True, blank=True)
     # May this customer eat now and pay later?
     credit_enabled = models.BooleanField(default=False)
+    # A manager switched credit off for this person, so the till may not switch it on again.
+    credit_blocked = models.BooleanField(default=False)
     credit_limit = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)  # empty: no limit
     monthly_statement = models.BooleanField(default=False)
     credit_days = models.PositiveSmallIntegerField(default=7)  # days to pay, after a statement or a bill

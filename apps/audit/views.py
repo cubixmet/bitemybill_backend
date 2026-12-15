@@ -1,8 +1,14 @@
+from functools import reduce
+from operator import or_
+from uuid import UUID
+
+from django.db.models import Q
+from django.utils.dateparse import parse_date
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.audit.models import AuditLog
-from apps.common.permissions import HasRestaurantAccess
+from apps.common.permissions import HasRestaurantPermission
 
 
 DEFAULT_PAGE_SIZE = 25
@@ -17,10 +23,16 @@ class AuditListView(APIView):
       - page (1-based, default 1)
       - page_size (default 25, max 100)
       - search (optional; matches action, object_type, actor email)
-      - action (optional exact/prefix filter)
+      - action (optional: part of the action's name)
+      - kinds (optional, comma separated beginnings, e.g. order.,kitchen.)
+      - object (optional: everything done to one record)
+      - actor (optional: user id)
+      - from, to (optional days, YYYY-MM-DD)
     """
 
-    permission_classes = [HasRestaurantAccess]
+    # The log names everyone's actions, so it is for those who manage the users.
+    permission_classes = [HasRestaurantPermission]
+    permission_scope = "users"
 
     def get(self, request):
         qs = AuditLog.objects.select_related("actor").order_by("-created_at")
@@ -31,14 +43,31 @@ class AuditListView(APIView):
         if action:
             qs = qs.filter(action__icontains=action)
 
+        kinds = [kind for kind in (request.query_params.get("kinds") or "").split(",") if kind.strip()]
+        if kinds:
+            qs = qs.filter(reduce(or_, (Q(action__startswith=kind.strip()) for kind in kinds)))
+        if record := request.query_params.get("object"):
+            qs = qs.filter(object_id=record)
+        if actor := request.query_params.get("actor"):
+            try:
+                qs = qs.filter(actor_id=UUID(actor))
+            except ValueError:
+                qs = qs.none()
+        for name, lookup in (("from", "created_at__date__gte"), ("to", "created_at__date__lte")):
+            try:
+                day = parse_date(request.query_params.get(name) or "")
+            except ValueError:
+                day = None
+            if day:
+                qs = qs.filter(**{lookup: day})
+
         search = (request.query_params.get("search") or "").strip()
         if search:
-            from django.db.models import Q
-
             qs = qs.filter(
                 Q(action__icontains=search)
                 | Q(object_type__icontains=search)
                 | Q(object_id__icontains=search)
+                | Q(label__icontains=search)
                 | Q(actor__email__icontains=search)
                 | Q(actor__display_name__icontains=search)
             )
@@ -85,10 +114,11 @@ class AuditListView(APIView):
                         "action": a.action,
                         "object_type": a.object_type,
                         "object_id": a.object_id,
+                        "label": a.label,
+                        "ip": a.ip,
                         "payload": a.payload,
                         "actor": getattr(a.actor, "email", None),
-                        "actor_name": getattr(a.actor, "display_name", None)
-                        or getattr(a.actor, "email", None),
+                        "actor_name": getattr(a.actor, "name", None),
                         "created_at": a.created_at,
                     }
                     for a in rows

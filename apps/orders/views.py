@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.decorators import action
@@ -13,11 +15,13 @@ from apps.orders.models import (
     DiningTable,
     KitchenTicket,
     Order,
+    OrderEdit,
     OrderItem,
     OrderItemModifier,
     OrderPayment,
     TableSession,
 )
+from apps.orders.editing import edit_bill
 from apps.orders.services import (
     advance_ticket,
     cancel_order,
@@ -123,6 +127,11 @@ class CollectSerializer(serializers.Serializer):
     # The rest goes on the customer's account, to be paid later.
     on_credit = serializers.BooleanField(required=False, default=False)
     customer = serializers.UUIDField(required=False, allow_null=True)
+    # Instead of `customer`: the person with this phone number, added if they are new.
+    customer_name = serializers.CharField(required=False, allow_blank=True, max_length=120)
+    customer_phone = serializers.CharField(required=False, allow_blank=True, max_length=20)
+    # Rupees off, given while paying.
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True)
     request_id = serializers.UUIDField(required=False, allow_null=True)
 
 
@@ -131,6 +140,39 @@ class RefundSerializer(serializers.Serializer):
     refunds = PaymentLineSerializer(many=True, required=False)
     reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
     request_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class EditLineSerializer(serializers.Serializer):
+    """A line already on the bill has an `id`. A new one has a `menu_item`."""
+
+    id = serializers.UUIDField(required=False)
+    menu_item = serializers.UUIDField(required=False)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=2)
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    modifiers = ModifierInSerializer(many=True, required=False)
+
+
+class EditBillSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=255, error_messages={"blank": "Say why the bill is being changed"})
+    # The whole bill as it should be. A line left out comes off.
+    items = EditLineSerializer(many=True, required=False)
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    delivery_fee = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    packaging_fee = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    customer_name = serializers.CharField(required=False, allow_blank=True, max_length=120)
+    customer_phone = serializers.CharField(required=False, allow_blank=True, max_length=20)
+    wasted = serializers.BooleanField(required=False, default=False)
+    to_kitchen = serializers.BooleanField(required=False, default=True)
+    was_total = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    request_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class OrderEditSerializer(serializers.ModelSerializer):
+    by = serializers.CharField(source="created_by.name", read_only=True, default="")
+
+    class Meta:
+        model = OrderEdit
+        fields = ("id", "reason", "changes", "before", "after", "total_before", "total_after", "by", "created_at")
 
 
 def _read(serializer_class, request):
@@ -181,6 +223,26 @@ class OrderSerializer(serializers.ModelSerializer):
             "placed_at",
             "items",
         )
+
+
+class StaffItemSerializer(OrderItemOutSerializer):
+    """Staff also see each dish's part of the discount. Guests and the printed bill do not."""
+
+    class Meta(OrderItemOutSerializer.Meta):
+        fields = (*OrderItemOutSerializer.Meta.fields, "discount")
+
+
+class StaffOrderSerializer(OrderSerializer):
+    items = StaffItemSerializer(many=True, read_only=True)
+    edits = OrderEditSerializer(many=True, read_only=True)
+    # The part of the discount that a loyalty reward gave.
+    reward_discount = serializers.SerializerMethodField()
+
+    class Meta(OrderSerializer.Meta):
+        fields = (*OrderSerializer.Meta.fields, "edits", "reward_discount")
+
+    def get_reward_discount(self, obj):
+        return sum((r.amount for r in obj.rewardredemption_set.all() if r.status == r.Status.APPLIED), Decimal("0"))
 
 
 class KitchenTicketSerializer(serializers.ModelSerializer):
@@ -245,12 +307,19 @@ class SessionViewSet(TenantModelViewSet):
     serializer_class = SessionSerializer
 
 
+def _dish(line) -> str:
+    return f"{line.quantity.normalize():f} × {line.name}"
+
+
 class OrderViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "orders"
+    quiet = True  # each action below writes its own entry
     permission_action = None
-    queryset = Order.objects.prefetch_related("items__modifiers", "payments").select_related("table")
-    serializer_class = OrderSerializer
+    queryset = Order.objects.prefetch_related(
+        "items__modifiers", "payments", "edits__created_by", "rewardredemption_set"
+    ).select_related("table")
+    serializer_class = StaffOrderSerializer
     filterset_fields = ["order_type", "status", "payment_status", "channel", "customer"]
     search_fields = ["number", "customer_name", "customer_phone"]
     # An order changes only through its actions, so totals and payments cannot be typed over.
@@ -260,30 +329,79 @@ class OrderViewSet(TenantModelViewSet):
         ser = OrderWriteSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         order = create_order(restaurant=request.restaurant, user=request.user, data=ser.validated_data)
-        log_action(request, "order.created", order, {"number": order.number})
-        return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
+        log_action(
+            request,
+            "order.created",
+            order,
+            {"total": order.total, "discount": order.discount, "dishes": [_dish(line) for line in order.items.all()]},
+        )
+        return Response(StaffOrderSerializer(order).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"])
     def send_kot(self, request, pk=None):
         order = self.get_object()
         ticket = send_kot(order, request.user)
+        log_action(request, "order.sent_to_kitchen", order, {"dishes": [_dish(line) for line in ticket.lines.all()]})
         return Response(KitchenTicketSerializer(ticket).data)
 
     @action(detail=True, methods=["post"])
     def collect_payment(self, request, pk=None):
         data = _read(CollectSerializer, request)
         reject_other_restaurants(data, request.restaurant)
+        order = self.get_object()
+        before = {payment.pk for payment in order.payments.all()}
+        was_credit, old_discount = order.on_credit, order.discount
+        membership = getattr(request, "membership", None)
         order = collect_payment(
-            self.get_object(),
+            order,
             data.get("payment_mode") or "",
             request.user,
             payments=data.get("payments"),
             request_id=data.get("request_id"),
             on_credit=data["on_credit"],
             customer=data.get("customer"),
+            customer_name=data.get("customer_name") or "",
+            customer_phone=data.get("customer_phone") or "",
+            may_open_credit=membership is None or membership.has_permission("billing", "Create"),
+            discount=data.get("discount"),
         )
-        log_action(request, "order.payment", order, {"paid": str(order.amount_paid), "mode": order.payment_mode})
-        return Response(OrderSerializer(order).data)
+        paid = [payment for payment in order.payments.all() if payment.pk not in before]
+        if order.discount != old_discount:
+            log_action(request, "order.discounted", order, {"discount": [old_discount, order.discount], "total": order.total})
+        if paid:
+            log_action(
+                request,
+                "order.payment",
+                order,
+                {
+                    "paid": sum(payment.amount for payment in paid),
+                    "methods": {payment.method: payment.amount for payment in paid},
+                    "left": order.balance,
+                },
+            )
+        if order.on_credit and not was_credit:
+            log_action(
+                request,
+                "order.credit",
+                order,
+                {"on_credit": order.balance, "customer": order.customer.name, "phone": order.customer.phone},
+            )
+        return Response(StaffOrderSerializer(order).data)
+
+    @action(detail=True, methods=["post"], url_path="edit-bill", permission_scope="billing", permission_action="Edit")
+    def edit_bill(self, request, pk=None):
+        order = self.get_object()
+        data = _read(EditBillSerializer, request)
+        known = data.get("request_id") and order.edits.filter(request_id=data["request_id"]).exists()
+        edit = edit_bill(order, data, request.user)
+        if not known:
+            log_action(
+                request,
+                "order.edited",
+                order,
+                {"reason": edit.reason, "changes": edit.changes, "total": [edit.total_before, edit.total_after]},
+            )
+        return Response(StaffOrderSerializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"], permission_scope="billing", permission_action="Refund")
     def refund(self, request, pk=None):
@@ -298,7 +416,7 @@ class OrderViewSet(TenantModelViewSet):
             request_id=data.get("request_id"),
         )
         log_action(request, "order.refunded", order, {"amount": str(before - order.amount_paid), "reason": data.get("reason") or ""})
-        return Response(OrderSerializer(order).data)
+        return Response(StaffOrderSerializer(order).data)
 
     @action(detail=True, methods=["post"])
     def transition(self, request, pk=None):
@@ -308,13 +426,19 @@ class OrderViewSet(TenantModelViewSet):
             return Response({"detail": "Invalid status"}, status=400)
         if status_value == Order.Status.CANCELLED and order.status != Order.Status.CANCELLED:
             return self.cancel(request, pk=pk)
-        return Response(OrderSerializer(change_status(order, status_value, request.user)).data)
+        before = order.get_status_display()
+        order = change_status(order, status_value, request.user)
+        log_action(request, "order.status_changed", order, {"status": [before, order.get_status_display()]})
+        return Response(StaffOrderSerializer(order).data)
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
-        order = cancel_order(self.get_object(), user=request.user)
-        log_action(request, "order.cancelled", order)
-        return Response(OrderSerializer(order).data)
+        order = self.get_object()
+        already = order.status == Order.Status.CANCELLED
+        order = cancel_order(order, user=request.user)
+        if not already:
+            log_action(request, "order.cancelled", order, {"total": order.total, "to_give_back": order.refund_due})
+        return Response(StaffOrderSerializer(order).data)
 
 
 class KitchenViewSet(TenantModelViewSet):
@@ -334,5 +458,9 @@ class KitchenViewSet(TenantModelViewSet):
         ticket = self.get_object()
         stage = request.data.get("stage")
         if stage:
+            before = ticket.get_stage_display()
             advance_ticket(ticket, stage)
+            log_action(
+                request, "kitchen.stage_changed", ticket.order, {"stage": [before, ticket.get_stage_display()]}
+            )
         return Response(KitchenTicketSerializer(ticket).data)

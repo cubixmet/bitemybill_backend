@@ -11,6 +11,28 @@ from apps.menu.costing import dish_cost, with_stock_links
 from apps.menu.models import ComboComponent, MenuCategory, MenuItem, MenuModifierGroup, MenuModifierOption
 
 
+COMBO_FIELDS = ("is_combo", "combo_offer", "combo_off", "offer_from", "offer_until", "components")
+
+
+def reprice_combos(dish):
+    """A dish changed its price, so combos sold at an offer on their dishes change too."""
+    for combo in MenuItem.objects.filter(components__item=dish, deleted_at__isnull=True).exclude(
+        combo_offer=MenuItem.ComboOffer.PRICE
+    ):
+        price = combo.offer_price()
+        if price != combo.price:
+            combo.price = price
+            combo.save(update_fields=["price", "updated_at"])
+
+
+def combo_figures(item) -> dict:
+    """What the dishes cost one by one, and what the combo saves."""
+    if not item.is_combo:
+        return {"separate_price": None, "saving": None}
+    separate = item.separate_price
+    return {"separate_price": separate, "saving": max(separate - item.price, Decimal("0"))}
+
+
 class ModifierOptionSerializer(serializers.ModelSerializer):
     class Meta:
         model = MenuModifierOption
@@ -33,10 +55,11 @@ class MenuCategoryBriefSerializer(serializers.ModelSerializer):
 
 class ComboComponentSerializer(serializers.ModelSerializer):
     name = serializers.CharField(source="item.name", read_only=True)
+    price = serializers.DecimalField(source="item.price", max_digits=12, decimal_places=2, read_only=True)
 
     class Meta:
         model = ComboComponent
-        fields = ("item", "name", "quantity")
+        fields = ("item", "name", "price", "quantity")
         extra_kwargs = {"quantity": {"min_value": Decimal("0.01")}}
 
 
@@ -84,11 +107,12 @@ class MenuItemSerializer(serializers.ModelSerializer):
             "stock_item_name",
             "stock_qty",
             "stock_unit",
-            "is_combo",
-            "components",
+            *COMBO_FIELDS,
         )
         extra_kwargs = {
-            "price": {"min_value": Decimal("0")},
+            # A combo with an offer gets its price from its dishes.
+            "price": {"min_value": Decimal("0"), "required": False},
+            "combo_off": {"min_value": Decimal("0")},
             "tax_rate": {"min_value": Decimal("0"), "max_value": Decimal("100")},
             "cost": {"min_value": Decimal("0")},
             "recipe_portion": {"min_value": Decimal("0.0001")},
@@ -100,6 +124,7 @@ class MenuItemSerializer(serializers.ModelSerializer):
         data = super().to_representation(obj)
         cost = dish_cost(obj, self.context.setdefault("units", UnitBook()))
         data.update(food_cost=cost.amount, cost_source=cost.source, can_make=cost.can_make)
+        data.update(combo_figures(obj), not_sold_because=obj.not_sold_because())
         return data
 
     def validate(self, attrs):
@@ -130,7 +155,44 @@ class MenuItemSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"components": "A combo can only contain single dishes on the menu"})
             if len(set(items)) != len(items):
                 raise serializers.ValidationError({"components": "Each dish can be listed once. Change its quantity"})
+        if is_combo:
+            self._check_offer(value, parts)
+        elif self.instance is None and attrs.get("price") is None:
+            raise serializers.ValidationError({"price": "Enter the price"})
         return attrs
+
+    def _check_offer(self, value, parts):
+        start, end = value("offer_from"), value("offer_until")
+        if start and end and end < start:
+            raise serializers.ValidationError({"offer_until": "The last day is before the first day"})
+        offer, off = value("combo_offer", MenuItem.ComboOffer.PRICE), value("combo_off", Decimal("0"))
+        if offer == MenuItem.ComboOffer.PRICE:
+            if value("price") is None:
+                raise serializers.ValidationError({"price": "Enter the combo's price"})
+            return
+        if offer == MenuItem.ComboOffer.PERCENT and off > 100:
+            raise serializers.ValidationError({"combo_off": "The offer cannot be more than 100%"})
+        if offer == MenuItem.ComboOffer.AMOUNT:
+            rows = parts if parts is not None else [
+                {"item": part.item, "quantity": part.quantity} for part in self.instance.components.all()
+            ]
+            full = sum((row["item"].price * row.get("quantity", 1) for row in rows), Decimal("0"))
+            if off > full:
+                raise serializers.ValidationError({"combo_off": f"The dishes cost ₹{full} together, so the offer cannot be more"})
+
+    def _set_offer_price(self, item):
+        price = item.offer_price() if item.is_combo else item.price
+        if price != item.price:
+            item.price = price
+            item.save(update_fields=["price", "updated_at"])
+
+    def _combo_category(self, restaurant):
+        """Combos get their own heading on the menu when none was chosen."""
+        found = MenuCategory.objects.filter(restaurant=restaurant, name__iexact="combos", deleted_at__isnull=True).first()
+        if found:
+            return found
+        slug = MenuCategorySerializer()._unique_slug("combos", restaurant)
+        return MenuCategory.objects.create(restaurant=restaurant, name="Combos", slug=slug, emoji="🍱")
 
     def _apply_components(self, item, parts):
         if not item.is_combo:
@@ -178,12 +240,17 @@ class MenuItemSerializer(serializers.ModelSerializer):
         categories = validated_data.pop("categories", None)
         parts = validated_data.pop("components", [])
         primary = validated_data.get("category")
+        if validated_data.get("is_combo"):
+            validated_data.setdefault("price", Decimal("0"))
+            if primary is None and not categories:
+                primary = validated_data["category"] = self._combo_category(validated_data["restaurant"])
         if primary is None and categories:
             validated_data["category"] = categories[0]
             primary = categories[0]
         item = super().create(validated_data)
         self._apply_categories(item, categories, primary=primary)
         self._apply_components(item, parts)
+        self._set_offer_price(item)
         return item
 
     @transaction.atomic
@@ -191,8 +258,12 @@ class MenuItemSerializer(serializers.ModelSerializer):
         categories = validated_data.pop("categories", None)
         parts = validated_data.pop("components", None)
         primary = validated_data.get("category", serializers.empty)
+        old_price = instance.price
         item = super().update(instance, validated_data)
         self._apply_components(item, parts)
+        self._set_offer_price(item)
+        if item.price != old_price:
+            reprice_combos(item)
         if categories is not None:
             primary_obj = None if primary is serializers.empty else primary
             self._apply_categories(item, categories, primary=primary_obj)
@@ -212,6 +283,7 @@ class PublicMenuItemSerializer(serializers.ModelSerializer):
     categories = MenuCategoryBriefSerializer(many=True, read_only=True)
     components = serializers.SerializerMethodField()
     tax_rate = serializers.SerializerMethodField()
+    is_available = serializers.SerializerMethodField()
 
     class Meta:
         model = MenuItem
@@ -235,6 +307,12 @@ class PublicMenuItemSerializer(serializers.ModelSerializer):
             "is_combo",
             "components",
         )
+
+    def get_is_available(self, obj):
+        return not obj.not_sold_because()
+
+    def to_representation(self, obj):
+        return {**super().to_representation(obj), **combo_figures(obj)}
 
     def get_tax_rate(self, obj):
         """The rate this dish is billed at, after the shop's own settings."""

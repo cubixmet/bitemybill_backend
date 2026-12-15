@@ -15,6 +15,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken
 
+from apps.audit.models import AuditLog
 from apps.billing.services import provision_restaurant
 from apps.inventory.models import InventoryItem, InventoryLedger, PurchaseOrder, StockReturn, Supplier, Unit
 from apps.inventory.units import UnitBook
@@ -23,7 +24,7 @@ from apps.notifications.models import Notification
 from apps.orders.models import KitchenTicket, Order, OrderItem
 from apps.orders.services import collect_payment, create_order, send_kot
 from apps.production.models import ProductionBatch, Recipe
-from apps.restaurants.models import RestaurantMembership, Role
+from apps.restaurants.models import Permission, RestaurantMembership, Role
 
 User = get_user_model()
 pytestmark = pytest.mark.django_db
@@ -160,6 +161,66 @@ def test_sale_takes_ingredients_once_whatever_is_pressed(shop):
     assert costs == {"Meals": D("70.00"), "Water": D("20.00"), "Tea": None}
     used = InventoryLedger.objects.filter(source_type="orderitem", item=shop.rice)
     assert {(u.entry_type, u.quantity) for u in used} == {("sales_consumption", D("-0.9")), ("waste", D("-0.1"))}
+
+
+def _recipe_call(s, method="patch", api=None, pk=None, **body):
+    url = "/api/v1/production/recipes/" + ("" if method == "post" else f"{pk or s.recipe.pk}/")
+    return getattr(api or s.api, method)(url, body, format="json")
+
+
+def test_dishes_are_connected_from_the_recipe_and_then_take_stock(shop):
+    """A dish nobody connected sells without moving stock. Connecting it from the recipe is enough."""
+    send_kot(_order(shop, (shop.tea, 10)))
+    assert _stock(shop.rice) == 10
+    rows = [{"item": str(shop.tea.pk), "portion": "0.5"}, {"item": str(shop.bottle.pk)}]
+    res = _recipe_call(shop, dishes=rows)
+    assert res.status_code == 200, res.data
+    assert {d["name"]: d["portion"] for d in res.data["dishes"]} == {"Tea": D("0.5"), "Water": D("1")}
+    for dish in (shop.tea, shop.bottle, shop.meal):
+        dish.refresh_from_db()
+    assert shop.meal.recipe is None, "a dish left out is no longer made from the recipe"
+    assert shop.bottle.stock_item is None, "one source of stock for each dish"
+    send_kot(_order(shop, (shop.tea, 10), (shop.meal, 5)))
+    assert _stock(shop.rice) == 9
+    logged = set(AuditLog.objects.filter(label="Rice base").values_list("action", flat=True))
+    assert {"recipe.dishes_connected", "recipe.updated"} <= logged
+    # Saving other parts of the recipe leaves the connections alone.
+    assert len(_recipe_call(shop, name="Rice").data["dishes"]) == 2
+
+
+def test_connecting_dishes_has_limits(shop):
+    combo = _combo(shop).data["id"]
+    other = _shop("Stock Lab Two")
+    for item in (combo, str(other.tea.pk)):
+        assert _recipe_call(shop, dishes=[{"item": item}]).status_code == 400
+    assert _recipe_call(shop, dishes=[{"item": str(shop.tea.pk)}] * 2).status_code == 400
+    assert _recipe_call(shop, dishes=[{"item": str(shop.tea.pk), "portion": "0"}]).status_code == 400
+    cook = User.objects.create_user(email="cook@test.com", password="demo1234", user_kind="staff")
+    role = Role.objects.create(code="cook", name="Cook")
+    role.permissions.add(*Permission.objects.filter(scope="recipes"))
+    RestaurantMembership.objects.create(user=cook, restaurant=shop.restaurant, role=role)
+    api = _client(cook, shop.restaurant)
+    assert _recipe_call(shop, api=api, dishes=[]).status_code == 400, "connecting changes the menu"
+    assert _recipe_call(shop, api=api, steps=["Boil"]).status_code == 200
+    shop.meal.refresh_from_db()
+    assert shop.meal.recipe == shop.recipe
+
+
+def test_cooking_steps_are_kept_in_order(shop):
+    res = _recipe_call(shop, steps=["  Wash the rice ", "", "Boil for 20 minutes", "Drain"])
+    assert res.data["steps"] == ["Wash the rice", "Boil for 20 minutes", "Drain"]
+    for bad in ("Boil", [{"text": "Boil"}], ["x" * 1001], ["Boil"] * 61):
+        assert _recipe_call(shop, steps=bad).status_code == 400
+
+
+def test_a_made_to_order_recipe_is_not_also_produced_in_batches(shop):
+    body = {"recipe": str(shop.recipe.pk), "product_name": "Rice base", "planned_qty": "10"}
+    assert shop.api.post("/api/v1/production/batches/", body, format="json").status_code == 400
+    assert _recipe_call(shop, prep_type="Pre-prepared").status_code == 200
+    batch = shop.api.post("/api/v1/production/batches/", body, format="json")
+    assert batch.status_code == 201, batch.data
+    shop.api.post(f"/api/v1/production/batches/{batch.data['id']}/complete/")
+    assert _recipe_call(shop, "get").data["ready_stock"]["quantity"] == 10
 
 
 def test_payment_without_a_kot_takes_stock(shop):

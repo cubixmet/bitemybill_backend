@@ -32,6 +32,7 @@ def profit_by(lines, *fields, **named):
         .values(*fields, **named)
         .annotate(
             sold=Sum("quantity"),
+            discount=Sum("discount"),
             sales=Round(Sum("net", output_field=_money), 2),
             costed_sales=Round(Sum("net", filter=Q(food_cost__isnull=False), output_field=_money), 2),
             sales_without_cost=Count("id", filter=Q(food_cost__isnull=True)),

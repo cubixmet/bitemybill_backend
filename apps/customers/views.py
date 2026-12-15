@@ -63,12 +63,13 @@ class CustomerSerializer(serializers.ModelSerializer):
             "segment_flags",
             "created_at",
             "credit_enabled",
+            "credit_blocked",
             "credit_limit",
             "monthly_statement",
             "credit_days",
             "outstanding",
         )
-        read_only_fields = ("points_balance", "enquiry_at")
+        read_only_fields = ("points_balance", "enquiry_at", "credit_blocked")
         extra_kwargs = {"credit_limit": {"min_value": 0}, "credit_days": {"max_value": 365}}
 
     def validate(self, attrs):
@@ -79,6 +80,11 @@ class CustomerSerializer(serializers.ModelSerializer):
         if changed and membership and not membership.has_permission("customers", "Approve"):
             raise serializers.ValidationError({"detail": "Ask a manager to change this customer's credit"})
         return attrs
+
+    def _keep_decision(self, validated, before):
+        """Switching credit off is remembered, so a cashier cannot switch it on by giving credit."""
+        if "credit_enabled" in validated and validated["credit_enabled"] != before:
+            validated["credit_blocked"] = not validated["credit_enabled"]
 
     def get_is_app_user(self, obj):
         return bool(obj.user_id) or obj.source == RestaurantCustomer.Source.APP
@@ -100,6 +106,7 @@ class CustomerSerializer(serializers.ModelSerializer):
         return super().create(validated)
 
     def update(self, instance, validated):
+        self._keep_decision(validated, instance.credit_enabled)
         if (
             validated.get("source") == RestaurantCustomer.Source.ENQUIRY
             and instance.source != RestaurantCustomer.Source.ENQUIRY

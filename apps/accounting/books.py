@@ -352,8 +352,15 @@ def _rows(source_type, source_ids, start):
     )
 
 
+def _line_ids(order) -> list:
+    """Also the lines taken off the bill, whose stock went back."""
+    from apps.orders.models import OrderItem
+
+    return list(OrderItem.every.filter(order=order).values_list("pk", flat=True))
+
+
 def _order_stock(order, start):
-    rows = _rows("orderitem", list(order.items.values_list("pk", flat=True)), start)
+    rows = _rows("orderitem", _line_ids(order), start)
     return timezone.localdate(order.placed_at), _stock_lines(rows), f"Food cost {order.number}"
 
 

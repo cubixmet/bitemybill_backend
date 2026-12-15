@@ -15,7 +15,7 @@ from apps.notifications.services import notify
 from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderItem, OrderItemModifier, OrderPayment
 from apps.orders.payments import already_recorded, read_lines, record, refresh
 from apps.orders.stock import check_stock, consume_order_stock, release_order_stock
-from apps.orders.tax import dish_rate, tax_breakdown
+from apps.orders.tax import dish_rate, share_discount, tax_breakdown
 from apps.printing import services as printing
 
 
@@ -68,12 +68,8 @@ def _priced_line(restaurant, row):
     )
     if item is None:
         raise ValidationError({"menu_item": "menu_item does not belong to this restaurant"})
-    if not item.is_available:
-        raise ValidationError({"menu_item": f"{item.name} is not available"})
-    if item.is_combo:
-        off = [p.item.name for p in item.components.all() if p.item.deleted_at or not p.item.is_available]
-        if off:
-            raise ValidationError({"menu_item": f"{item.name} is not available because {', '.join(off)} is sold out"})
+    if why := item.not_sold_because():
+        raise ValidationError({"menu_item": f"{item.name} is not available: {why}"})
     modifiers = []
     for mod in row.get("modifiers") or []:
         name = (mod.get("name") or "").strip()
@@ -90,12 +86,16 @@ def _priced_line(restaurant, row):
 
 def compute_totals(order: Order):
     """Total the bill. Each line keeps the rate it was sold at."""
-    subtotal = Decimal("0")
-    lines = []
-    for item in order.items.all().prefetch_related("modifiers"):
-        line = (item.unit_price + sum((mod.price for mod in item.modifiers.all()), Decimal("0"))) * item.quantity
-        lines.append((item.tax_rate, line))
-        subtotal += line
+    items = list(order.items.order_by("created_at", "id").prefetch_related("modifiers"))
+    amounts = [
+        (item.unit_price + sum((mod.price for mod in item.modifiers.all()), Decimal("0"))) * item.quantity for item in items
+    ]
+    subtotal = sum(amounts, Decimal("0"))
+    for item, share in zip(items, share_discount(amounts, order.discount)):
+        if item.discount != share:
+            item.discount = share
+            item.save(update_fields=["discount", "updated_at"])
+    lines = [(item.tax_rate, amount) for item, amount in zip(items, amounts)]
     rows = tax_breakdown(lines, order.discount, order.tax_inclusive)
     tax = sum((row["tax"] for row in rows), Decimal("0"))
     taxable = sum((row["taxable"] for row in rows), Decimal("0"))
@@ -123,6 +123,31 @@ def next_order_number(restaurant):
         .aggregate(highest=Max("sequence"))["highest"]
     )
     return f"{prefix}-{max(highest or 0, 1000) + 1}"
+
+
+def add_line(order, item, modifiers, row, quantity, price) -> OrderItem:
+    line = OrderItem.objects.create(
+        order=order,
+        menu_item=item,
+        name=item.name,
+        quantity=quantity,
+        unit_price=price,
+        tax_rate=dish_rate(item, order.restaurant),
+        hsn_code=item.hsn_code,
+        notes=row.get("notes") or "",
+        station=item.station or row.get("station") or "",
+        components=[
+            {
+                "name": part.item.name,
+                "quantity": str(part.quantity.normalize()) if part.quantity % 1 else str(int(part.quantity)),
+                "station": part.item.station,
+            }
+            for part in (item.components.all() if item.is_combo else [])
+        ],
+    )
+    for name, extra in modifiers:
+        OrderItemModifier.objects.create(item=line, name=name, price=extra)
+    return line
 
 
 @transaction.atomic
@@ -179,28 +204,10 @@ def create_order(*, restaurant, user, data: dict, agreed_total=None) -> Order:
         or bool(getattr(getattr(restaurant, "settings", None), "tax_inclusive", False)),
     )
     for row, quantity, price, (item, modifiers) in zip(items_data, quantities, prices, priced):
-        oi = OrderItem.objects.create(
-            order=order,
-            menu_item=item,
-            name=item.name,
-            quantity=quantity,
-            unit_price=price,
-            tax_rate=dish_rate(item, restaurant),
-            hsn_code=item.hsn_code,
-            notes=row.get("notes") or "",
-            station=item.station or row.get("station") or "",
-            components=[
-                {
-                    "name": part.item.name,
-                    "quantity": str(part.quantity.normalize()) if part.quantity % 1 else str(int(part.quantity)),
-                    "station": part.item.station,
-                }
-                for part in (item.components.all() if item.is_combo else [])
-            ],
-        )
-        for name, price in modifiers:
-            OrderItemModifier.objects.create(item=oi, name=name, price=price)
+        add_line(order, item, modifiers, row, quantity, price)
     compute_totals(order)
+    if agreed_total is None and discount > order.subtotal:
+        raise ValidationError({"discount": f"The discount is more than the ₹{order.subtotal} of items"})
     if data.get("reward"):
         _use_reward(order, data["reward"])
     check_stock(order)
@@ -241,7 +248,10 @@ def _lock(order: Order):
     """Hold the order row and read its current state, so two screens cannot clash."""
     Order.objects.select_for_update(no_key=True).get(pk=order.pk)
     order.refresh_from_db(
-        fields=["status", "payment_status", "payment_mode", "amount_paid", "returned_amount", "total", "on_credit"]
+        fields=[
+            "status", "payment_status", "payment_mode", "amount_paid", "returned_amount", "on_credit",
+            "subtotal", "discount", "tax", "tax_lines", "delivery_fee", "packaging_fee", "total",
+        ]
     )
 
 
@@ -317,22 +327,37 @@ def send_kot(order: Order, user=None):
 
 @transaction.atomic
 def collect_payment(
-    order: Order, payment_mode="", user=None, *, payments=None, request_id=None, on_credit=False, customer=None
+    order: Order,
+    payment_mode="",
+    user=None,
+    *,
+    payments=None,
+    request_id=None,
+    on_credit=False,
+    customer=None,
+    customer_name="",
+    customer_phone="",
+    may_open_credit=False,
+    discount=None,
 ):
     """Take one or more payments. With no amounts, the whole balance is paid by `payment_mode`.
 
     The order is finished when nothing is left to pay, or when `on_credit` puts the rest on
-    the customer's account.
+    the customer's account. Someone who `may_open_credit` can give credit to a person it was
+    never switched on for, and to a new one, by name and phone. `discount` is rupees off, given
+    at the counter before anything is paid.
     """
     if on_credit:
-        customer = _credit_customer(order, customer)
+        customer = _credit_customer(order, customer, customer_name, customer_phone, user)
     _lock(order)
-    if already_recorded(order, request_id) or (on_credit and order.on_credit):
+    if already_recorded(order, request_id) or (on_credit and order.on_credit and not payments):
         return order
     if order.status == Order.Status.CANCELLED:
         raise ValidationError({"detail": "This order is cancelled and cannot be paid"})
     if order.payment_status in (Order.PaymentStatus.PAID, Order.PaymentStatus.REFUNDED):
         raise ValidationError({"detail": f"This order is already {order.get_payment_status_display().lower()}"})
+    if discount:
+        _discount_at_counter(order, discount, user)
     balance = order.balance
     lines = read_lines(
         payments,
@@ -344,18 +369,35 @@ def collect_payment(
     consume_order_stock(order, user)
     record(order, lines, kind=OrderPayment.Kind.PAYMENT, user=user, request_id=request_id)
     if on_credit and order.balance:
-        _put_on_credit(order, customer)
+        _put_on_credit(order, customer, may_open_credit)
+    elif on_credit and not order.customer_id:
+        _put_name(order, customer)  # they paid it all after all; the bill still carries their name
     finish_if_paid(order, user)
     if not order.balance or order.on_credit:
         printing.bill_paid(order, user)
     return order
 
 
-def _credit_customer(order, customer):
+def _discount_at_counter(order, discount, user):
+    if order.amount_paid or order.returned_amount or order.on_credit:
+        raise ValidationError({"discount": "This bill already has a payment. Use Edit bill to change its discount"})
+    if discount < 0:
+        raise ValidationError({"discount": "The discount cannot be negative"})
+    if order.discount + discount > order.subtotal:
+        raise ValidationError({"discount": f"The discount is more than the ₹{order.subtotal} of items"})
+    order.discount += discount
+    order.save(update_fields=["discount", "updated_at"])
+    compute_totals(order)
+    books.post("order", order, user)
+
+
+def _credit_customer(order, customer, name, phone, user):
     """Lock the customer before the order, the same way round as when they pay."""
-    from apps.customers.credit import lock_customer
+    from apps.customers.credit import find_or_add, lock_customer
     from apps.customers.models import RestaurantCustomer
 
+    if not customer and (phone or name):
+        return lock_customer(find_or_add(order.restaurant, name=name, phone=phone, user=user))
     pk = customer or order.customer_id
     found = RestaurantCustomer.objects.filter(pk=pk, restaurant=order.restaurant, deleted_at__isnull=True).first()
     if found is None:
@@ -363,18 +405,24 @@ def _credit_customer(order, customer):
     return lock_customer(found)
 
 
-def _put_on_credit(order, customer):
-    from apps.customers.credit import check_credit
+def _put_on_credit(order, customer, may_open_credit=False):
+    from apps.customers.credit import check_credit, open_credit
 
     already_theirs = order.balance if order.customer_id == customer.pk else Decimal("0")
     try:
+        if may_open_credit:
+            open_credit(customer)
         check_credit(customer, order.balance - already_theirs)
     except ValueError as exc:
         raise ValidationError({"detail": str(exc)}) from exc
+    order.on_credit = True
+    _put_name(order, customer)
+
+
+def _put_name(order, customer):
     order.customer = customer
     order.customer_name = order.customer_name or customer.name
     order.customer_phone = order.customer_phone or customer.phone
-    order.on_credit = True
     order.save(update_fields=["customer", "customer_name", "customer_phone", "on_credit", "updated_at"])
 
 
@@ -447,18 +495,24 @@ def refund_order(order: Order, *, refunds=None, method="", reason="", user=None,
     _lock(order)
     if already_recorded(order, request_id):
         return order
+    # A bill that was edited down leaves money to give back. Its sale is lower already.
+    owed_back = order.refund_due if order.status != Order.Status.CANCELLED else Decimal("0")
+    if owed_back:
+        refunds = refunds or [{"method": method, "amount": owed_back}]
     refunds, method = _split_refund(order, refunds, method)
     if order.amount_paid <= 0:
         raise ValidationError({"detail": "There is no payment to give back on this order"})
     cancelled = order.status == Order.Status.CANCELLED
-    if not cancelled and not reason.strip():
+    if not cancelled and not owed_back and not reason.strip():
         raise ValidationError({"reason": "Say why the money is being given back"})
     lines = read_lines(
         refunds,
         whole=order.amount_paid,
         method=method,
-        limit=order.amount_paid,
-        limit_message=f"Only ₹{order.amount_paid} was paid on this order",
+        limit=owed_back or order.amount_paid,
+        limit_message=f"Give back the ₹{owed_back} left over from the edited bill first"
+        if owed_back
+        else f"Only ₹{order.amount_paid} was paid on this order",
     )
     record(
         order,
@@ -466,8 +520,8 @@ def refund_order(order: Order, *, refunds=None, method="", reason="", user=None,
         kind=OrderPayment.Kind.REFUND,
         user=user,
         request_id=request_id,
-        note=reason.strip(),
-        lowers_sale=not cancelled,
+        note=reason.strip() or ("Bill edited" if owed_back else ""),
+        lowers_sale=not cancelled and not owed_back,
     )
     if not cancelled:
         books.post("order", order, user)

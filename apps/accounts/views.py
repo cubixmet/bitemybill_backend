@@ -60,6 +60,26 @@ class RegisterView(APIView):
         return Response(issue_tokens(user), status=status.HTTP_201_CREATED)
 
 
+def _log_for_shops(request, user, action, payload=None):
+    """Signing in names no restaurant, so it is noted at each one the person works in."""
+    from apps.audit.models import AuditLog
+    from apps.common.audit import client_ip, plain
+
+    AuditLog.objects.bulk_create(
+        AuditLog(
+            restaurant_id=shop,
+            actor=user,
+            action=action,
+            object_type="User",
+            object_id=str(user.pk),
+            label=user.name[:160],
+            payload=plain(payload or {}),
+            ip=client_ip(request),
+        )
+        for shop in user.memberships.filter(is_active=True).values_list("restaurant_id", flat=True)
+    )
+
+
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
     throttle_classes = [LoginThrottle]
@@ -72,12 +92,7 @@ class LoginView(APIView):
         payload = issue_tokens(user)
         if location is not None:
             payload["location"] = location
-            log_action(
-                request,
-                "auth.login_location",
-                user,
-                location,
-            )
+        _log_for_shops(request, user, "auth.login", location)
         return Response(payload)
 
     def _enforce_location(self, user, data):
@@ -179,6 +194,8 @@ class LogoutView(APIView):
                 RefreshToken(token).blacklist()
             except Exception:
                 pass
+        if request.user.is_authenticated:
+            _log_for_shops(request, request.user, "auth.logout")
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -197,6 +214,7 @@ class ChangePasswordView(APIView):
             return Response({"detail": "Wrong password"}, status=400)
         request.user.set_password(ser.validated_data["new_password"])
         request.user.save()
+        _log_for_shops(request, request.user, "auth.password_changed")
         return Response({"ok": True})
 
 

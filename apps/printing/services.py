@@ -232,6 +232,34 @@ def order_cancelled(order, user=None):
     _later(work)
 
 
+def dishes_stopped(ticket, lines, edit, user=None):
+    """Dishes were taken off a bill. Tell the cooks, if their ticket was printed."""
+
+    def work():
+        every = printers_for(ticket.restaurant, Printer.Purpose.KITCHEN)
+        seen = set(
+            PrintJob.objects.filter(ticket=ticket, kind=Kind.KOT, status__in=(Status.DONE, Status.PRINTING, Status.WAITING))
+            .values_list("printer_id", flat=True)
+        )
+        for printer, mine in share_lines(lines, every):
+            if printer is None or printer.pk not in seen:
+                continue
+            _make(
+                ticket.restaurant,
+                Kind.KOT,
+                printer,
+                f"kot:{ticket.pk}:{printer.pk}:edit:{edit.pk}",
+                lambda copy, mine=mine, printer=printer: documents.kitchen_ticket(
+                    ticket, mine, cancelled=True, large=printer.large_text
+                ),
+                user=user,
+                order=ticket.order,
+                ticket=ticket,
+            )
+
+    _later(work)
+
+
 # ---- the print helper -------------------------------------------------------------------------
 
 

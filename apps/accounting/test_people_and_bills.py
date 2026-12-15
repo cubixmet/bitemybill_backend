@@ -378,7 +378,7 @@ def test_credit_needs_permission_and_stops_at_the_limit(shop):
     order = _order(shop)
     path = f"/orders/{order.id}/collect_payment/"
     _post(shop, path, {"on_credit": True}, expect=400)
-    stranger = _customer(shop, phone="9000000002", credit_enabled=False)
+    stranger = _customer(shop, phone="9000000002", credit_enabled=False, credit_blocked=True)
     _post(shop, path, {"on_credit": True, "customer": str(stranger.id)}, expect=400)
     beena = _customer(shop, credit_limit=200)
     _post(shop, path, {"on_credit": True, "customer": str(beena.id)})

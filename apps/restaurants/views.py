@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.invite import send_set_password_email
 from apps.billing.services import provision_restaurant
-from apps.common.audit import log_action
+from apps.common.audit import changes_between, log_action, snapshot
 from apps.common.permissions import HasRestaurantAccess, HasRestaurantPermission, IsPlatformAdmin
 from apps.restaurants.models import Restaurant, RestaurantMembership, RestaurantSettings, Role
 from apps.restaurants.serializers import (
@@ -65,6 +65,12 @@ class MyRestaurantsView(APIView):
         return Response(RestaurantSerializer(restaurant, context={"request": request}).data, status=201)
 
 
+def _log_settings(request, record, before):
+    changes = changes_between(record, before, snapshot(record))
+    if changes:
+        log_action(request, "restaurant.settings_changed", record, {"changes": changes})
+
+
 class RestaurantDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -91,8 +97,9 @@ class RestaurantDetailView(APIView):
             return err
         ser = RestaurantSerializer(restaurant, data=request.data, partial=True, context={"request": request})
         ser.is_valid(raise_exception=True)
+        before = snapshot(restaurant)
         ser.save()
-        log_action(request, "restaurant.settings_changed", restaurant, request.data)
+        _log_settings(request, restaurant, before)
         restaurant = _restaurant_queryset_for_serialize().filter(pk=restaurant.pk).first()
         return Response(RestaurantSerializer(restaurant, context={"request": request}).data)
 
@@ -109,11 +116,12 @@ class RestaurantSettingsView(APIView):
         settings_obj, _ = RestaurantSettings.objects.get_or_create(restaurant=request.restaurant)
         ser = SettingsSerializer(settings_obj, data=request.data, partial=True)
         ser.is_valid(raise_exception=True)
+        before = snapshot(settings_obj)
         ser.save()
         if "theme" in request.data:
             request.restaurant.theme = request.data["theme"]
             request.restaurant.save(update_fields=["theme"])
-        log_action(request, "restaurant.settings_changed", settings_obj, request.data)
+        _log_settings(request, settings_obj, before)
         return Response(SettingsSerializer(settings_obj).data)
 
 
@@ -136,11 +144,12 @@ class MembershipViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(restaurant=self.request.restaurant)
-        log_action(self.request, "membership.created", serializer.instance)
+        log_action(self.request, "membership.created", serializer.instance, {"role": serializer.instance.role.name})
 
     def perform_update(self, serializer):
-        serializer.save()
-        log_action(self.request, "membership.updated", serializer.instance)
+        before = snapshot(serializer.instance)
+        member = serializer.save()
+        log_action(self.request, "membership.updated", member, {"changes": changes_between(member, before, snapshot(member))})
 
     def perform_destroy(self, instance):
         log_action(self.request, "membership.removed", instance)

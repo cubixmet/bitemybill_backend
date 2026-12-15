@@ -5,7 +5,7 @@ Stock leaves when an item goes to the kitchen, or when it is paid for if that co
 a payment after the KOT never takes the stock a second time.
 """
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from rest_framework.exceptions import ValidationError
 
@@ -20,6 +20,7 @@ from apps.orders.models import KitchenTicket, Order, OrderItem
 from apps.production.services import ensure_output_item
 
 _Type = InventoryLedger.Type
+ZERO = Decimal("0")
 
 
 def _blocks_short_sales(restaurant):
@@ -128,38 +129,54 @@ def _cooking_started(order, line):
     return any(stage != KitchenTicket.Stage.NEW for stage in stages) or order.status not in not_started
 
 
-def release_order_stock(order: Order, user=None):
-    """Undo the stock of a cancelled order. Call before its status changes, with the row locked.
-
-    Not started: everything goes back. Already cooking: the food is gone, so it becomes wastage.
-    """
-    lines = list(order.items.filter(stock_status=OrderItem.StockStatus.DEDUCTED))
+def _taken(lines) -> dict:
+    """What each line holds from stock now, after anything already put back: {line id: [movements]}."""
     entries = InventoryLedger.objects.filter(
         source_type="orderitem", source_id__in=[line.pk for line in lines]
     ).select_related("item__unit")
-    by_line = {}
+    held = {}
     for entry in entries:
-        by_line.setdefault(entry.source_id, []).append(entry)
-    lock_items([entry.item for entry in entries])
-    for line in lines:
-        wasted = _cooking_started(order, line)
-        for entry in by_line.get(line.pk, []):
-            if wasted and entry.entry_type == _Type.WASTE:
+        if entry.entry_type == _Type.WASTE:
+            # Food thrown away when the bill was changed is gone. It is not held by the line.
+            if entry.waste_kind != InventoryLedger.WasteKind.PROCESS:
+                continue
+            kind = _Type.WASTE
+        else:
+            kind = _Type.SALES_CONSUMPTION
+        key = (entry.item_id, kind, entry.waste_kind, entry.waste_reason)
+        row = held.setdefault(entry.source_id, {}).setdefault(key, {"entry": entry, "quantity": ZERO, "value": ZERO})
+        row["quantity"] += entry.quantity
+        row["value"] += entry.quantity * (entry.unit_cost or 0)
+    return {line: [row for row in rows.values() if row["quantity"]] for line, rows in held.items()}
+
+
+def _put_back(order, parts, user, why):
+    """Undo stock of lines. `parts` is [(line, share, wasted)], where share 1 is the whole line.
+
+    Wasted food does not go back on the shelf. It is moved from sales to wastage.
+    """
+    held = _taken([line for line, _, _ in parts])
+    lock_items([row["entry"].item for rows in held.values() for row in rows])
+    for line, share, wasted in parts:
+        for row in held.get(line.pk, []):
+            entry, quantity = row["entry"], (row["quantity"] * share).quantize(QTY, ROUND_HALF_UP)
+            waste = entry.entry_type == _Type.WASTE
+            if not quantity or (wasted and waste):
                 continue
             common = {
                 "restaurant": order.restaurant,
                 "item": entry.item,
                 "user": user,
                 "reference": order.number,
-                "unit_cost": entry.unit_cost or 0,
+                "unit_cost": row["value"] / row["quantity"],
                 "source": line,
                 "allow_negative": True,
                 "alert": False,
             }
             post_ledger(
-                entry_type=_Type.WASTE if entry.entry_type == _Type.WASTE else _Type.SALE_CANCELLED,
-                quantity=-entry.quantity,
-                note=f"Order cancelled · {line.name}"[:255],
+                entry_type=_Type.WASTE if waste else _Type.SALE_CANCELLED,
+                quantity=-quantity,
+                note=f"{why} · {line.name}"[:255],
                 waste_kind=entry.waste_kind,
                 waste_reason=entry.waste_reason,
                 **common,
@@ -167,13 +184,34 @@ def release_order_stock(order: Order, user=None):
             if wasted:
                 post_ledger(
                     entry_type=_Type.WASTE,
-                    quantity=entry.quantity,
-                    note=f"Cancelled after cooking started · {line.name}"[:255],
+                    quantity=quantity,
+                    note=f"{why} after it was cooked · {line.name}"[:255],
                     waste_kind=InventoryLedger.WasteKind.LOSS,
                     waste_reason=InventoryLedger.WasteReason.CANCELLED_ORDER,
                     **common,
                 )
+
+
+def release_order_stock(order: Order, user=None):
+    """Undo the stock of a cancelled order. Call before its status changes, with the row locked.
+
+    Not started: everything goes back. Already cooking: the food is gone, so it becomes wastage.
+    """
+    lines = list(order.items.filter(stock_status=OrderItem.StockStatus.DEDUCTED))
+    parts = [(line, Decimal("1"), _cooking_started(order, line)) for line in lines]
+    _put_back(order, parts, user, "Order cancelled")
+    for line, _, wasted in parts:
         line.stock_status = OrderItem.StockStatus.WASTED if wasted else OrderItem.StockStatus.RETURNED
         line.save(update_fields=["stock_status", "updated_at"])
     if lines:
         books.post("order_stock", order, user)
+
+
+def release_part(order: Order, line: OrderItem, quantity: Decimal, *, wasted: bool, user=None):
+    """Some or all of one line comes off the bill. Call before the line's quantity changes."""
+    if line.stock_status != OrderItem.StockStatus.DEDUCTED:
+        return
+    _put_back(order, [(line, quantity / line.quantity, wasted)], user, "Bill changed")
+    if quantity == line.quantity:
+        line.stock_status = OrderItem.StockStatus.WASTED if wasted else OrderItem.StockStatus.RETURNED
+    books.post("order_stock", order, user)

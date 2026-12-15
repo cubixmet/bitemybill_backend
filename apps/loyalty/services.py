@@ -3,7 +3,7 @@
 from decimal import ROUND_FLOOR, Decimal
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -79,6 +79,23 @@ def earn_for_order(order):
     if points <= 0:
         return None
     return _move(order.customer, Kind.EARNED, points, reference=str(order.id), note=f"Order {order.number}")
+
+
+@transaction.atomic
+def correct_points(order):
+    """The bill changed after its points were given, so give or take the difference."""
+    if order.customer_id is None:
+        return None
+    _lock(order.customer)
+    given = LoyaltyLedger.objects.filter(customer=order.customer, kind=Kind.EARNED, reference=str(order.id))
+    earned = given.aggregate(s=Sum("points"))["s"]
+    if earned is None:
+        return None
+    # Points already spent are not taken back below zero.
+    change = max(points_for_order(order) - earned, -order.customer.points_balance)
+    if not change:
+        return None
+    return _move(order.customer, Kind.EARNED, change, reference=str(order.id), note=f"Order {order.number} changed")
 
 
 def _why_not(reward, *, now, used) -> str:
@@ -157,9 +174,9 @@ def undo_order(order):
         redemption.status = Status.RETURNED
         redemption.save(update_fields=["status", "updated_at"])
     entries = LoyaltyLedger.objects.filter(customer=order.customer, reference=str(order.id))
-    earned = entries.filter(kind=Kind.EARNED).first()
+    earned = entries.filter(kind=Kind.EARNED).aggregate(s=Sum("points"))["s"] or ZERO
     taken = entries.filter(kind=Kind.ADJUSTED, points__lt=0).exists()
-    if earned and not taken and (points := min(earned.points, order.customer.points_balance)) > 0:
+    if not taken and (points := min(earned, order.customer.points_balance)) > 0:
         _move(order.customer, Kind.ADJUSTED, -points, reference=str(order.id), note=f"Order {order.number} cancelled")
 
 

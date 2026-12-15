@@ -23,6 +23,9 @@ class SettingsSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             name: {"min_value": Decimal("0"), "max_value": Decimal("100")}
             for name in ("tax_rate", "target_food_cost_pct", "min_margin_pct", "cost_rise_alert_pct", "waste_alert_pct")
+        } | {
+            "half_day_under_hours": {"min_value": Decimal("0"), "max_value": Decimal("24")},
+            "month_working_days": {"min_value": 1, "max_value": 31},
         }
 
     def validate_gstin(self, value):

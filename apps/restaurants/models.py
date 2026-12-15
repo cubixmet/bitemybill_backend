@@ -105,6 +105,13 @@ class RestaurantSettings(TimeStampedModel):
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     login_radius_m = models.PositiveIntegerField(default=200)
     require_location_login = models.BooleanField(default=False)
+    # Clocking in and out only works within the same radius.
+    clock_needs_location = models.BooleanField(default=False)
+    # Someone who worked fewer hours than this is paid for half a day. 0 turns it off.
+    half_day_under_hours = models.DecimalField(max_digits=4, decimal_places=2, default=0)
+    # Monthly staff are paid for the days they clocked in, out of this many working days.
+    pay_by_clock = models.BooleanField(default=False)
+    month_working_days = models.PositiveSmallIntegerField(default=26)
 
     def save(self, *args, **kwargs):
         if not self.order_types:

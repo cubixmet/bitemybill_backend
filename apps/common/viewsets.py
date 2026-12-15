@@ -2,6 +2,8 @@ from django.db.models import Model, ProtectedError
 from rest_framework.exceptions import ValidationError
 from rest_framework.viewsets import ModelViewSet
 
+from apps.common.audit import ActivityMixin
+
 
 def reject_other_restaurants(data, restaurant, field=""):
     """Refuse any linked record (also inside nested lines) that another restaurant owns."""
@@ -17,8 +19,9 @@ def reject_other_restaurants(data, restaurant, field=""):
             raise ValidationError({field or "detail": "This does not belong to this restaurant"})
 
 
-class TenantModelViewSet(ModelViewSet):
+class TenantModelViewSet(ActivityMixin, ModelViewSet):
     permission_scope = None
+    permission_action = None
     filterset_fields = []
     search_fields = []
     ordering_fields = ["created_at"]

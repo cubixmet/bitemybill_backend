@@ -44,6 +44,24 @@ def tax_breakdown(lines, discount, inclusive) -> list[dict]:
     return rows
 
 
+def share_discount(amounts, discount) -> list[Decimal]:
+    """Each line's part of a bill's discount, by its price: ₹6 off ₹10 tea and ₹50 porotta is ₹1 and ₹5.
+
+    Rounding the running total, not each part, keeps the sum exact and no part below zero.
+    """
+    total = sum(amounts, ZERO)
+    discount = min(discount, total)
+    if total <= 0 or discount <= 0:
+        return [ZERO for _ in amounts]
+    shares, so_far, given = [], ZERO, ZERO
+    for amount in amounts:
+        so_far += amount
+        upto = (discount * so_far / total).quantize(PAISA, ROUND_HALF_UP)
+        shares.append(upto - given)
+        given = upto
+    return shares
+
+
 def public_tax_settings(restaurant) -> dict:
     """What a menu or checkout screen needs to show the right total."""
     settings = getattr(restaurant, "settings", None)

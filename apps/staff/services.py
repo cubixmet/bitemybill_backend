@@ -58,11 +58,11 @@ def _attendance_credit(mark: str) -> Decimal:
     return Decimal("0")
 
 
-def _hours_worked(att) -> Decimal | None:
-    if not att.check_in_at or not att.check_out_at or att.check_out_at <= att.check_in_at:
-        return None
-    seconds = Decimal((att.check_out_at - att.check_in_at).total_seconds())
-    return (seconds / 3600).quantize(Decimal("0.01"))
+def _drop_wage(staff, day):
+    """The day no longer earns anything. A wage someone approved or typed in stays."""
+    for wage in DailyWageSettlement.objects.filter(staff=staff, date=day, source="auto", approved=False, amount_paid=0):
+        books.unpost("dailywage", wage)
+        wage.delete()
 
 
 @transaction.atomic
@@ -82,12 +82,14 @@ def generate_daily_wages(*, restaurant, day: date | None = None, staff_ids: list
         credit = _attendance_credit(att.mark)
         hours = None
         if staff.wage_type == "hourly":
-            hours = _hours_worked(att)
-            if not hours:
+            hours = att.hours
+            if not hours or credit <= 0:
                 # Still at work, or never checked in. Paid once they check out.
+                _drop_wage(staff, day)
                 continue
             amount = (staff.wage_amount * hours).quantize(Decimal("0.01"))
         elif credit <= 0:
+            _drop_wage(staff, day)
             continue
         else:
             amount = (staff.wage_amount * credit).quantize(Decimal("0.01"))
@@ -200,13 +202,17 @@ def generate_monthly_payroll(
             total += net
     else:
         start, end = _month_bounds(period)
-        expected = Decimal(_weekdays(start, end))
+        rules = getattr(restaurant, "settings", None)
+        by_clock = bool(rules and rules.pay_by_clock)
+        expected = Decimal(max(rules.month_working_days, 1) if by_clock else _weekdays(start, end))
         staff_qs = StaffProfile.objects.filter(
             restaurant=restaurant, is_active=True, wage_type="monthly", deleted_at__isnull=True
         )
         for staff in staff_qs:
             marks = list(
-                Attendance.objects.filter(restaurant=restaurant, staff=staff, date__gte=start, date__lte=end)
+                Attendance.objects.filter(
+                    restaurant=restaurant, staff=staff, date__gte=start, date__lte=end
+                ).prefetch_related("punches")
             )
             # Full monthly salary minus unpaid absences / half-days.
             # Unmarked days stay paid (typical mid-month / incomplete roster).
@@ -216,6 +222,11 @@ def generate_monthly_payroll(
                     unpaid += Decimal("1")
                 elif m.mark == Attendance.Mark.HALF_DAY:
                     unpaid += Decimal("0.5")
+            if by_clock:
+                # Only days on record are paid: days worked, and leave that a manager gave.
+                present = sum((_attendance_credit(m.mark) for m in marks), Decimal("0"))
+                leave = sum(1 for m in marks if m.mark == Attendance.Mark.LEAVE)
+                unpaid = max(expected - present - leave, Decimal("0"))
             days = (expected - unpaid).quantize(Decimal("0.01"))
             if days < 0:
                 days = Decimal("0")
@@ -236,6 +247,7 @@ def generate_monthly_payroll(
                 advance_tracked=True,
                 wage_basis="monthly",
                 days_worked=days,
+                hours_worked=sum((m.hours or Decimal("0") for m in marks), Decimal("0")),
                 source="auto",
             )
             total += net

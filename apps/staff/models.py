@@ -40,8 +40,39 @@ class Attendance(RestaurantOwnedModel):
     check_out_at = models.DateTimeField(null=True, blank=True)
     distance_m = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
 
+    # A manager chose the mark, so clocking in and out leaves it alone.
+    mark_fixed = models.BooleanField(default=False)
+
     class Meta:
         unique_together = ("staff", "date")
+
+    @property
+    def hours(self) -> Decimal | None:
+        """Hours at work, without the breaks between two shifts. Empty while nothing is finished."""
+        punches = list(self.punches.all())
+        spans = [(p.in_at, p.out_at) for p in punches] or [(self.check_in_at, self.check_out_at)]
+        seconds = sum((end - start).total_seconds() for start, end in spans if start and end and end > start)
+        return (Decimal(seconds) / 3600).quantize(Decimal("0.01")) if seconds else None
+
+
+class ClockPunch(RestaurantOwnedModel):
+    """One clock-in and its clock-out, with where each was done. A day can have several."""
+
+    attendance = models.ForeignKey(Attendance, on_delete=models.CASCADE, related_name="punches")
+    in_at = models.DateTimeField()
+    in_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    in_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    in_distance_m = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    out_at = models.DateTimeField(null=True, blank=True)
+    out_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    out_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    out_distance_m = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Empty when the person did it. Otherwise who did it for them, and why times were changed.
+    by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    note = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["in_at"]
 
 
 class PaymentStatus(models.TextChoices):
@@ -108,6 +139,7 @@ class Payslip(TimeStampedModel):
     advance_tracked = models.BooleanField(default=False)
     wage_basis = models.CharField(max_length=20, default="monthly")
     days_worked = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    hours_worked = models.DecimalField(max_digits=7, decimal_places=2, default=0)
     source = models.CharField(max_length=16, default="auto")
     payment_status = models.CharField(
         max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID

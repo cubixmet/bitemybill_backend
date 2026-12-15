@@ -11,6 +11,7 @@ from django.db import transaction
 from django.db.models import DecimalField, F, OuterRef, Subquery, Sum, Value
 from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from apps.accounting import books
 from apps.accounting.forms import already_saved, money_fields, row, statement
@@ -42,6 +43,40 @@ def with_outstanding(customers):
 
 def lock_customer(customer) -> RestaurantCustomer:
     return RestaurantCustomer.objects.select_for_update(no_key=True).get(pk=customer.pk)
+
+
+def find_or_add(restaurant, *, name="", phone="", user=None) -> RestaurantCustomer:
+    """The customer with this phone number, or a new one. Credit is never given without a number."""
+    name, phone = (name or "").strip(), (phone or "").strip()
+    digits = "".join(c for c in phone if c.isdigit())
+    if not 7 <= len(digits) <= 15:
+        raise ValidationError({"customer_phone": "Enter the customer's phone number"})
+    people = RestaurantCustomer.objects.filter(restaurant=restaurant)
+    # +91 98470 11111 and 9847011111 are the same person.
+    same = people.filter(phone__endswith=digits[-10:]) if len(digits) >= 10 else people.filter(phone=digits)
+    found = same.filter(deleted_at__isnull=True).order_by("created_at").first()
+    if found:
+        return found
+    if not name:
+        raise ValidationError({"customer_name": "Enter the customer's name"})
+    phone = digits[-10:] if len(digits) >= 10 else digits
+    customer, _ = people.update_or_create(
+        restaurant=restaurant,
+        phone=phone,
+        defaults={"name": name[:120], "deleted_at": None},
+        create_defaults={"name": name[:120], "created_by": user, "source": RestaurantCustomer.Source.POS},
+    )
+    return customer
+
+
+def open_credit(customer):
+    """Let this customer pay later. Someone a manager refused stays refused."""
+    if customer.credit_enabled:
+        return
+    if customer.credit_blocked:
+        raise ValueError(f"A manager switched off credit for {customer.name}")
+    customer.credit_enabled = True
+    customer.save(update_fields=["credit_enabled", "updated_at"])
 
 
 def check_credit(customer, extra: Decimal):

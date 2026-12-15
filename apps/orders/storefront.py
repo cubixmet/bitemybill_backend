@@ -6,10 +6,12 @@ from django.db import transaction
 from django.db.models import Count, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, serializers, status
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.audit import log_action
 from apps.accounts.serializers import issue_tokens
 from apps.accounts.views import LoginThrottle
 from apps.customers.models import CustomerAddress, RestaurantCustomer
@@ -89,6 +91,8 @@ class StorefrontMenuView(StorefrontMixin, APIView):
         )
         items = (
             MenuItem.objects.filter(restaurant=r, deleted_at__isnull=True, is_available=True)
+            .exclude(offer_from__gt=timezone.localdate())
+            .exclude(offer_until__lt=timezone.localdate())
             .select_related("category")
             .prefetch_related("categories", "modifier_groups__options", "components__item")
         )
@@ -204,6 +208,8 @@ class StorefrontCheckoutView(StorefrontMixin, APIView):
                 f"{order.customer_name or 'Guest'} · {count:g} items · ₹{order.total:.2f}",
                 key=f"order:{order.pk}:new",
             )
+        request.restaurant = r
+        log_action(request, "order.placed_by_guest", order, {"total": order.total, "type": order.get_order_type_display()})
         return Response(OrderSerializer(order).data, status=201)
 
 
@@ -226,7 +232,10 @@ class StorefrontOrderCancelView(StorefrontMixin, APIView):
 
     def post(self, request, slug, pk):
         order = get_object_or_404(Order, restaurant=self.restaurant(), created_by=request.user, pk=pk)
-        return Response(OrderSerializer(cancel_order(order, by_customer=True, user=request.user)).data)
+        order = cancel_order(order, by_customer=True, user=request.user)
+        request.restaurant = order.restaurant
+        log_action(request, "order.cancelled_by_guest", order, {"total": order.total})
+        return Response(OrderSerializer(order).data)
 
 
 def _customer_for_user(restaurant, user, *, create=False):

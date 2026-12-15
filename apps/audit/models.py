@@ -14,6 +14,8 @@ class AuditLog(TimeStampedModel):
     action = models.CharField(max_length=80)
     object_type = models.CharField(max_length=80, blank=True)
     object_id = models.CharField(max_length=64, blank=True)
+    # What a person would call it: an order number, a dish, someone's name.
+    label = models.CharField(max_length=160, blank=True, default="")
     payload = models.JSONField(default=dict)
     ip = models.GenericIPAddressField(null=True, blank=True)
 

@@ -48,6 +48,7 @@ class NotificationViewSet(TenantModelViewSet):
     """The alerts this person's role covers, from the last 30 days."""
 
     permission_classes = [HasRestaurantPermission]
+    quiet = True  # reading an alert is not worth a log entry
     queryset = Notification.objects.all()
     serializer_class = NotificationSerializer
     http_method_names = ["get", "patch", "post", "head", "options"]

@@ -180,6 +180,11 @@ class OrderPayment(RestaurantOwnedModel):
         ]
 
 
+class LiveItems(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(quantity__gt=0)
+
+
 class OrderItem(TimeStampedModel):
     class StockStatus(models.TextChoices):
         PENDING = "pending", "Not taken yet"
@@ -203,6 +208,35 @@ class OrderItem(TimeStampedModel):
     stock_status = models.CharField(max_length=16, choices=StockStatus.choices, default=StockStatus.PENDING)
     # Food cost of the whole line when it was sold. Empty when it was not known.
     food_cost = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # This line's part of the bill's discount. For reports and staff, never printed on the bill.
+    discount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+
+    # A line taken off a bill stays with quantity 0, because its stock movements point to it.
+    objects = LiveItems()
+    every = models.Manager()
+
+
+class OrderEdit(RestaurantOwnedModel):
+    """One change to a bill after it was made: who, when, why, and the bill before and after."""
+
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="edits")
+    reason = models.CharField(max_length=255)
+    changes = models.JSONField(default=list)  # ["Tea: 2 → 1", …]
+    before = models.JSONField(default=dict)
+    after = models.JSONField(default=dict)
+    total_before = models.DecimalField(max_digits=12, decimal_places=2)
+    total_after = models.DecimalField(max_digits=12, decimal_places=2)
+    request_id = models.UUIDField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "request_id"],
+                condition=models.Q(request_id__isnull=False),
+                name="order_edit_request_once",
+            )
+        ]
 
 
 class OrderItemModifier(TimeStampedModel):

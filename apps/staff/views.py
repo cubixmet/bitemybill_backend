@@ -19,14 +19,23 @@ from apps.staff.advances import (
     staff_statement,
     undo_advance,
 )
-from apps.staff.models import Attendance, DailyWageSettlement, PayrollRun, Payslip, StaffAdvance, StaffProfile
+from apps.staff.clock import (
+    clock_in,
+    clock_out,
+    fix_mark,
+    needs_location,
+    open_punch,
+    pay_is_settled,
+    read_point,
+    set_times,
+)
+from apps.staff.models import Attendance, ClockPunch, DailyWageSettlement, PayrollRun, Payslip, StaffAdvance, StaffProfile
 from apps.staff.services import (
     approve_wages,
     check_slip,
     create_manual_wage,
     generate_daily_wages,
     generate_monthly_payroll,
-    haversine_m,
     parse_day,
     parse_period,
     settle_daily_wage,
@@ -50,9 +59,33 @@ class StaffSerializer(serializers.ModelSerializer):
             "is_active",
         )
 
+    def validate_user(self, user):
+        """The login this person clocks in with. It must work here, and belong to one person."""
+        if user is None:
+            return user
+        restaurant = self.context["request"].restaurant
+        if not user.memberships.filter(restaurant=restaurant).exists():
+            raise serializers.ValidationError("This login does not belong to this restaurant")
+        others = StaffProfile.objects.filter(restaurant=restaurant, user=user, deleted_at__isnull=True)
+        if self.instance:
+            others = others.exclude(pk=self.instance.pk)
+        if other := others.first():
+            raise serializers.ValidationError(f"This login is already used by {other.name}")
+        return user
+
+
+class PunchSerializer(serializers.ModelSerializer):
+    by = serializers.CharField(source="by.name", read_only=True, default="")
+
+    class Meta:
+        model = ClockPunch
+        fields = ("id", "in_at", "in_distance_m", "out_at", "out_distance_m", "by", "note")
+
 
 class AttendanceSerializer(serializers.ModelSerializer):
     staff_name = serializers.CharField(source="staff.name", read_only=True)
+    hours = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
+    punches = PunchSerializer(many=True, read_only=True)
 
     class Meta:
         model = Attendance
@@ -68,7 +101,11 @@ class AttendanceSerializer(serializers.ModelSerializer):
             "check_in_at",
             "check_out_at",
             "distance_m",
+            "hours",
+            "punches",
         )
+        # Times come from clocking in and out, or from a correction with a reason.
+        read_only_fields = ("latitude", "longitude", "check_in_at", "check_out_at", "distance_m")
 
 
 class WageSerializer(serializers.ModelSerializer):
@@ -112,6 +149,7 @@ class PayslipSerializer(serializers.ModelSerializer):
             "advance",
             "wage_basis",
             "days_worked",
+            "hours_worked",
             "source",
             "payment_status",
             "amount_paid",
@@ -145,6 +183,14 @@ class StaffViewSet(TenantModelViewSet):
     queryset = StaffProfile.objects.all()
     serializer_class = StaffSerializer
     search_fields = ["name", "phone"]
+
+    @action(detail=False, methods=["get"])
+    def logins(self, request):
+        """The logins of this restaurant, to choose which one a person clocks in with."""
+        members = request.restaurant.memberships.select_related("user", "role").order_by("user__display_name", "user__email")
+        return Response(
+            [{"id": str(m.user_id), "name": m.user.name or m.user.email, "role": m.role.name} for m in members if m.user.is_active]
+        )
 
     def perform_destroy(self, instance):
         """Someone who was ever paid is hidden, not erased, so old pay records stay."""
@@ -200,123 +246,147 @@ class AdvanceViewSet(TenantModelViewSet):
         return Response({str(person): amount for person, amount in advances_owed(request.restaurant).items()})
 
 
+class TimesForm(serializers.Serializer):
+    check_in_at = serializers.DateTimeField()
+    check_out_at = serializers.DateTimeField(required=False, allow_null=True)
+    reason = serializers.CharField(max_length=255, error_messages={"blank": "Say why the times are changed"})
+
+
+def _clock(moment) -> str:
+    return f"{timezone.localtime(moment):%I:%M %p}" if moment else "none"
+
+
 class AttendanceViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "staff"
-    queryset = Attendance.objects.select_related("staff")
+    queryset = Attendance.objects.select_related("staff").prefetch_related("punches__by")
     serializer_class = AttendanceSerializer
     filterset_fields = ["date", "staff", "mark"]
 
-    @action(detail=False, methods=["post"])
-    def check_in(self, request):
-        """Mark present for a staff member, optionally validating GPS against restaurant."""
-        staff_id = request.data.get("staff")
-        if not staff_id:
-            return Response({"detail": "staff is required"}, status=400)
-        staff = StaffProfile.objects.filter(restaurant=request.restaurant, pk=staff_id).first()
-        if not staff:
-            return Response({"detail": "Staff not found"}, status=404)
+    def perform_create(self, serializer):
+        super().perform_create(serializer)
+        fix_mark(serializer.instance)
 
-        from django.utils import timezone
+    def perform_update(self, serializer):
+        super().perform_update(serializer)
+        if "mark" in serializer.validated_data:
+            fix_mark(serializer.instance)
 
-        day = parse_day(request.data.get("date"))
-        lat = request.data.get("latitude")
-        lng = request.data.get("longitude")
-        settings_obj = getattr(request.restaurant, "settings", None)
-        distance = None
-        if settings_obj and settings_obj.require_location_login:
-            if lat is None or lng is None:
-                return Response({"detail": "Location required for on-site check-in"}, status=400)
-            if settings_obj.latitude is None or settings_obj.longitude is None:
-                return Response({"detail": "Restaurant location is not configured"}, status=400)
-            distance = Decimal(
-                str(
-                    round(
-                        haversine_m(
-                            float(lat),
-                            float(lng),
-                            float(settings_obj.latitude),
-                            float(settings_obj.longitude),
-                        ),
-                        2,
-                    )
-                )
+    def _mine(self):
+        """The staff record of the person who is signed in."""
+        return StaffProfile.objects.filter(
+            restaurant=self.request.restaurant, user=self.request.user, deleted_at__isnull=True, is_active=True
+        ).first()
+
+    def _own_record(self):
+        staff = self._mine()
+        if staff is None:
+            raise serializers.ValidationError(
+                {"detail": "Your login is not linked to a staff record. Ask a manager to link it in Staff"}
             )
-            if distance > settings_obj.login_radius_m:
-                return Response(
-                    {
-                        "detail": f"Outside restaurant geofence ({distance}m > {settings_obj.login_radius_m}m)",
-                        "distance_m": distance,
-                    },
-                    status=403,
-                )
+        return staff
 
-        mark = request.data.get("mark") or Attendance.Mark.PRESENT
-        att, _ = Attendance.objects.update_or_create(
-            restaurant=request.restaurant,
-            staff=staff,
-            date=day,
-            defaults={
-                "mark": mark,
-                "note": request.data.get("note") or "",
-                "latitude": lat,
-                "longitude": lng,
-                "check_in_at": timezone.now(),
-                "distance_m": distance,
+    def _answer(self, record, status=200):
+        record = self.get_queryset().get(pk=record.pk)
+        return Response({**AttendanceSerializer(record).data, "wage_approved": pay_is_settled(record)}, status=status)
+
+    def _log_clock(self, way, record, point):
+        log_action(
+            self.request,
+            f"attendance.{way}",
+            record,
+            {
+                "distance_m": point["distance_m"],
+                "by_themselves": record.staff.user_id == self.request.user.pk,
+                **({"hours": record.hours} if way == "clock_out" else {}),
             },
         )
-        # Auto-create daily wage when daily staff checks in
-        if staff.wage_type == "daily" and mark in (
-            Attendance.Mark.PRESENT,
-            Attendance.Mark.LATE,
-            Attendance.Mark.HALF_DAY,
-        ):
-            generate_daily_wages(restaurant=request.restaurant, day=day, staff_ids=[staff.id])
-        return Response(AttendanceSerializer(att).data, status=201)
+
+    # Everyone may clock themselves in and out, whatever their role.
+    @action(detail=False, methods=["get"], permission_scope=None)
+    def me(self, request):
+        staff = self._mine()
+        settings = getattr(request.restaurant, "settings", None)
+        rows = self.get_queryset().filter(staff=staff).order_by("-date")[:31] if staff else []
+        running = open_punch(staff) if staff else None
+        return Response(
+            {
+                "staff": {"id": str(staff.pk), "name": staff.name} if staff else None,
+                "clocked_in_at": running.in_at if running else None,
+                "needs_location": needs_location(request.restaurant),
+                "radius_m": settings.login_radius_m if settings else None,
+                "days": AttendanceSerializer(rows, many=True).data,
+            }
+        )
+
+    @action(detail=False, methods=["post"], permission_scope=None)
+    def clock_in(self, request):
+        staff = self._own_record()
+        point = read_point(request.restaurant, request.data)
+        record = clock_in(staff, point)
+        self._log_clock("clock_in", record, point)
+        return self._answer(record, 201)
+
+    @action(detail=False, methods=["post"], permission_scope=None)
+    def clock_out(self, request):
+        staff = self._own_record()
+        point = read_point(request.restaurant, request.data)
+        record = clock_out(staff, point)
+        self._log_clock("clock_out", record, point)
+        return self._answer(record)
+
+    # For someone else, by a person who manages attendance.
+    @action(detail=False, methods=["post"])
+    def check_in(self, request):
+        if not request.data.get("staff"):
+            return Response({"detail": "staff is required"}, status=400)
+        staff = StaffProfile.objects.filter(restaurant=request.restaurant, pk=request.data["staff"]).first()
+        if not staff:
+            return Response({"detail": "Staff not found"}, status=404)
+        mark = request.data.get("mark") or None
+        if mark and mark not in Attendance.Mark.values:
+            return Response({"detail": "Choose a mark from the list"}, status=400)
+        point = read_point(request.restaurant, request.data)
+        record = clock_in(
+            staff,
+            point,
+            by=request.user,
+            day=parse_day(request.data.get("date")),
+            mark=mark,
+            note=(request.data.get("note") or "")[:255],
+        )
+        self._log_clock("clock_in", record, point)
+        return self._answer(record, 201)
 
     @action(detail=True, methods=["post"])
     def check_out(self, request, pk=None):
-        """Record check-out time; optionally re-validate GPS."""
-        from django.utils import timezone
+        record = self.get_object()
+        point = read_point(request.restaurant, request.data)
+        record = clock_out(record.staff, point, by=request.user)
+        self._log_clock("clock_out", record, point)
+        return self._answer(record)
 
-        att = self.get_object()
-        lat = request.data.get("latitude")
-        lng = request.data.get("longitude")
-        settings_obj = getattr(request.restaurant, "settings", None)
-        if settings_obj and settings_obj.require_location_login:
-            if lat is None or lng is None:
-                return Response({"detail": "Location required for check-out"}, status=400)
-            if settings_obj.latitude is None or settings_obj.longitude is None:
-                return Response({"detail": "Restaurant location is not configured"}, status=400)
-            distance = Decimal(
-                str(
-                    round(
-                        haversine_m(
-                            float(lat),
-                            float(lng),
-                            float(settings_obj.latitude),
-                            float(settings_obj.longitude),
-                        ),
-                        2,
-                    )
-                )
-            )
-            if distance > settings_obj.login_radius_m:
-                return Response(
-                    {
-                        "detail": f"Outside restaurant geofence ({distance}m > {settings_obj.login_radius_m}m)",
-                        "distance_m": distance,
-                    },
-                    status=403,
-                )
-            att.distance_m = distance
-            att.latitude = lat
-            att.longitude = lng
-        att.check_out_at = timezone.now()
-        att.save(update_fields=["check_out_at", "distance_m", "latitude", "longitude", "updated_at"])
-        if att.staff.wage_type == "hourly":
-            generate_daily_wages(restaurant=request.restaurant, day=att.date, staff_ids=[att.staff_id])
-        return Response(AttendanceSerializer(att).data)
+    @action(detail=True, methods=["post"], permission_action="Edit")
+    def set_times(self, request, pk=None):
+        """Correct a day's times. The reason is kept."""
+        record = self.get_object()
+        form = TimesForm(data=request.data)
+        form.is_valid(raise_exception=True)
+        before = [record.check_in_at, record.check_out_at]
+        data = form.validated_data
+        record = set_times(record, data["check_in_at"], data.get("check_out_at"), reason=data["reason"], by=request.user)
+        log_action(
+            request,
+            "attendance.times_changed",
+            record,
+            {
+                "reason": data["reason"],
+                "date": record.date,
+                "clock_in": [_clock(before[0]), _clock(record.check_in_at)],
+                "clock_out": [_clock(before[1]), _clock(record.check_out_at)],
+            },
+        )
+        return self._answer(record)
 
 
 class WageViewSet(TenantModelViewSet):
@@ -340,11 +410,13 @@ class WageViewSet(TenantModelViewSet):
         obj = self.get_object()
         approve_wages(DailyWageSettlement.objects.filter(pk=obj.pk), request.user)
         obj.refresh_from_db()
+        log_action(request, "wage.approved", obj.staff, {"amount": obj.amount, "date": obj.date})
         return Response(WageSerializer(obj).data)
 
     @action(detail=False, methods=["post"])
     def approve_all(self, request):
         updated = approve_wages(self.get_queryset(), request.user)
+        log_action(request, "wage.approved_all", None, {"wages": updated})
         return Response({"approved": updated})
 
     @action(detail=True, methods=["post"])
@@ -373,6 +445,7 @@ class WageViewSet(TenantModelViewSet):
         """Auto-generate daily wages from today's (or given) attendance."""
         day = parse_day(request.data.get("date"))
         created = generate_daily_wages(restaurant=request.restaurant, day=day)
+        log_action(request, "wage.generated", None, {"date": day, "wages": len(created)})
         return Response(
             {"created": len(created), "date": str(day), "items": WageSerializer(created, many=True).data}
         )
@@ -396,6 +469,7 @@ class WageViewSet(TenantModelViewSet):
             )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=400)
+        log_action(request, "wage.entered", staff, {"amount": obj.amount, "date": obj.date})
         return Response(WageSerializer(obj).data, status=201)
 
 

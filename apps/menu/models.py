@@ -1,4 +1,7 @@
+from decimal import ROUND_HALF_UP, Decimal
+
 from django.db import models
+from django.utils import timezone
 
 from apps.common.models import RestaurantOwnedModel, SoftDeleteModel, TimeStampedModel
 
@@ -26,6 +29,11 @@ class MenuCategory(RestaurantOwnedModel, SoftDeleteModel):
 
 
 class MenuItem(RestaurantOwnedModel, SoftDeleteModel):
+    class ComboOffer(models.TextChoices):
+        PRICE = "price", "Own price"
+        AMOUNT = "amount", "Rupees off"
+        PERCENT = "percent", "Percent off"
+
     # Primary category (kept for sorting/compat); also linked via M2M `categories`.
     category = models.ForeignKey(
         MenuCategory,
@@ -66,11 +74,46 @@ class MenuItem(RestaurantOwnedModel, SoftDeleteModel):
     stock_qty = models.DecimalField(max_digits=12, decimal_places=4, default=1)
     stock_unit = models.CharField(max_length=16, blank=True, default="")
     is_combo = models.BooleanField(default=False)
+    # How a combo is priced. An offer follows the dishes inside: when their prices change, so does the combo's.
+    combo_offer = models.CharField(max_length=8, choices=ComboOffer.choices, default=ComboOffer.PRICE)
+    combo_off = models.DecimalField(max_digits=12, decimal_places=2, default=0)  # rupees or percent off
+    # The days a combo is sold. Empty means no limit on that side.
+    offer_from = models.DateField(null=True, blank=True)
+    offer_until = models.DateField(null=True, blank=True)
     # Empty means the category's target, or else the shop's.
     target_food_cost_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
 
     class Meta:
         ordering = ["name"]
+
+    @property
+    def separate_price(self):
+        """What a combo's dishes cost when bought one by one."""
+        return sum((part.item.price * part.quantity for part in self.components.all()), Decimal("0")).quantize(
+            Decimal("0.01")
+        )
+
+    def offer_price(self):
+        """The price of a combo from its offer."""
+        if self.combo_offer == self.ComboOffer.PRICE:
+            return self.price
+        full = self.separate_price
+        off = self.combo_off if self.combo_offer == self.ComboOffer.AMOUNT else full * self.combo_off / 100
+        return max(full - off, Decimal("0")).quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+    def not_sold_because(self) -> str:
+        """Why this dish cannot be ordered now, or nothing."""
+        if not self.is_available:
+            return "Sold out"
+        if not self.is_combo:
+            return ""
+        today = timezone.localdate()
+        if self.offer_from and today < self.offer_from:
+            return f"Starts on {self.offer_from:%d %b}"
+        if self.offer_until and today > self.offer_until:
+            return f"Ended on {self.offer_until:%d %b}"
+        off = [part.item.name for part in self.components.all() if part.item.deleted_at or not part.item.is_available]
+        return f"{', '.join(off)} {'is' if len(off) == 1 else 'are'} sold out" if off else ""
 
     def sync_primary_category(self):
         """Keep FK primary in sync with the first M2M category."""
