@@ -3,12 +3,11 @@ from decimal import Decimal
 from django.db import transaction
 
 from apps.inventory.models import InventoryItem, InventoryLedger, Unit
-from apps.inventory.services import convert, post_ledger
+from apps.accounting import books
+from apps.inventory.services import lock_items, post_ledger, set_item_cost
+from apps.inventory.units import UnitBook
 from apps.production.models import ProductionBatch, Recipe
-
-
-def _ingredient_waste(ing) -> Decimal:
-    return ing.resolved_wastage()
+from apps.production.usage import recipe_uses, total_cost
 
 
 def ensure_output_item(recipe: Recipe) -> InventoryItem | None:
@@ -16,15 +15,20 @@ def ensure_output_item(recipe: Recipe) -> InventoryItem | None:
     if recipe.output_item_id:
         return recipe.output_item
 
-    unit = Unit.objects.filter(code__iexact=(recipe.yield_unit or "pcs")[:16]).first()
+    unit = UnitBook().find(recipe.yield_unit)
     if not unit:
         unit = Unit.objects.filter(code="pcs").first() or Unit.objects.first()
     if not unit:
         return None
 
+    # A recipe named after its own ingredient ("Rice" from Rice) still needs its own stock item.
+    name = recipe.name
+    if recipe.ingredients.filter(inventory_item__name=name).exists():
+        name = f"{name[:140]} (prepared)"
     item, _ = InventoryItem.objects.get_or_create(
         restaurant=recipe.restaurant,
-        name=recipe.name,
+        name=name,
+        deleted_at=None,
         defaults={
             "category": recipe.category or "Prepared",
             "unit": unit,
@@ -45,7 +49,7 @@ def _post_finished_balance_waste(*, batch: ProductionBatch, qty: Decimal, user=N
     output = ensure_output_item(batch.recipe)
     if not output:
         raise ValueError("No finished-goods inventory item available for balance wastage")
-    waste_qty = convert(qty, batch.unit or output.unit.code, output.unit)
+    waste_qty = UnitBook().convert_yield(qty, batch.recipe.yield_unit, output)
     if waste_qty > output.quantity:
         waste_qty = output.quantity
     if waste_qty <= 0:
@@ -58,7 +62,16 @@ def _post_finished_balance_waste(*, batch: ProductionBatch, qty: Decimal, user=N
         user=user,
         reference=str(batch.id),
         note=note or f"Balance / leftover wastage · {batch.product_name}",
+        waste_kind=InventoryLedger.WasteKind.LOSS,
+        waste_reason=InventoryLedger.WasteReason.LEFTOVER,
+        source=batch,
     )
+
+
+def _lock_batch(batch: ProductionBatch):
+    """A double click must not use up the ingredients twice."""
+    ProductionBatch.objects.select_for_update(no_key=True).get(pk=batch.pk)
+    batch.refresh_from_db()
 
 
 @transaction.atomic
@@ -69,8 +82,11 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
     Ingredient wastage (shell/trim) → WASTE on ingredient items.
     Finished leftover / unsold balance → WASTE on recipe output item.
     """
+    _lock_batch(batch)
     if batch.posted:
         return batch
+    if batch.status == ProductionBatch.Status.CANCELLED:
+        raise ValueError("This batch was cancelled")
     if actual is not None:
         batch.actual_qty = Decimal(actual)
     leftover = Decimal(wastage) if wastage is not None else Decimal(batch.wastage_qty or 0)
@@ -86,40 +102,41 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
     if batch.recipe.yield_qty:
         scale = produced / batch.recipe.yield_qty
 
-    for ing in batch.recipe.ingredients.select_related("inventory_item", "inventory_item__unit"):
-        gross = Decimal(ing.quantity) * scale
-        waste = _ingredient_waste(ing) * scale
-        if waste > gross:
-            waste = gross
-        usable = gross - waste
-
-        if usable:
-            qty = convert(usable, ing.unit_code, ing.inventory_item.unit)
+    book = UnitBook()
+    uses = recipe_uses(batch.recipe, scale, book)
+    output = ensure_output_item(batch.recipe)
+    lock_items([use.item for use in uses] + ([output] if output else []))
+    for use in uses:
+        if use.usable:
             post_ledger(
                 restaurant=batch.restaurant,
-                item=ing.inventory_item,
+                item=use.item,
                 entry_type=InventoryLedger.Type.PRODUCTION_CONSUMPTION,
-                quantity=-qty,
+                quantity=-use.usable,
                 user=user,
                 reference=str(batch.id),
                 note=f"Production {batch.product_name} · usable",
+                source=batch,
             )
-        if waste:
-            qty_w = convert(waste, ing.unit_code, ing.inventory_item.unit)
-            label = ing.wastage_note or "recipe wastage"
+        if use.waste:
             post_ledger(
                 restaurant=batch.restaurant,
-                item=ing.inventory_item,
+                item=use.item,
                 entry_type=InventoryLedger.Type.WASTE,
-                quantity=-qty_w,
+                quantity=-use.waste,
                 user=user,
                 reference=str(batch.id),
-                note=f"Recipe wastage ({label}) · {batch.product_name}",
+                note=f"Recipe wastage ({use.waste_note or 'recipe wastage'}) · {batch.product_name}",
+                waste_kind=InventoryLedger.WasteKind.PROCESS,
+                waste_reason=use.waste_reason,
+                source=batch,
             )
 
-    output = ensure_output_item(batch.recipe)
     if output and produced > 0:
-        in_qty = convert(produced, batch.unit or output.unit.code, output.unit)
+        in_qty = book.convert_yield(produced, batch.recipe.yield_unit, output)
+        cost = total_cost(uses)
+        if cost is not None:
+            set_item_cost(output, cost / in_qty, user=user, source=batch)
         post_ledger(
             restaurant=batch.restaurant,
             item=output,
@@ -128,6 +145,7 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
             user=user,
             reference=str(batch.id),
             note=f"Production output · {batch.product_name}",
+            source=batch,
         )
         if leftover > 0:
             _post_finished_balance_waste(
@@ -140,6 +158,7 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
     batch.status = ProductionBatch.Status.COMPLETED
     batch.posted = True
     batch.save()
+    books.post("batch", batch, user)
     return batch
 
 
@@ -152,6 +171,7 @@ def record_balance_waste(batch: ProductionBatch, *, quantity: Decimal, user=None
     qty = Decimal(quantity)
     if qty <= 0:
         raise ValueError("Balance wastage quantity must be greater than zero")
+    _lock_batch(batch)
     if batch.status != ProductionBatch.Status.COMPLETED:
         raise ValueError("Complete the batch before recording leftover balance wastage")
 
@@ -167,4 +187,5 @@ def record_balance_waste(batch: ProductionBatch, *, quantity: Decimal, user=None
     if note:
         batch.note = (batch.note + " · " if batch.note else "") + note
     batch.save(update_fields=["wastage_qty", "note", "updated_at"])
+    books.post("batch", batch, user)
     return batch

@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.db import models
 
 from apps.common.models import RestaurantOwnedModel, TimeStampedModel
@@ -28,48 +30,40 @@ class Recipe(RestaurantOwnedModel):
     selling_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
     def overhead_cost(self):
-        from decimal import Decimal
-
         return (
             Decimal(self.electricity_cost or 0)
             + Decimal(self.gas_fuel_cost or 0)
             + Decimal(self.labor_cost or 0)
         )
 
-    def ingredient_cost(self):
-        from decimal import Decimal
+    @property
+    def cooked_to_order(self):
+        """Made to order takes its ingredients on each sale. Anything prepared ahead
+        took them when the batch was produced, so a sale takes the finished food."""
+        return self.prep_type == "Made to Order"
 
-        from apps.inventory.services import convert
+    def ingredient_cost(self, book=None):
+        """Cost of one full recipe, or None if an ingredient has no cost or a wrong unit."""
+        from apps.production.usage import recipe_uses, total_cost
 
-        cached = getattr(self, "_ingredient_cost_cache", None)
-        if cached is not None:
-            return cached
+        if not hasattr(self, "_ingredient_cost_cache"):
+            try:
+                cost = total_cost(recipe_uses(self, book=book))
+            except ValueError:
+                cost = None
+            self._ingredient_cost_cache = None if cost is None else cost.quantize(Decimal("0.01"))
+        return self._ingredient_cost_cache
 
-        total = Decimal("0")
-        # Use .all() so prefetch_related("ingredients__inventory_item") is honored
-        # (chained .select_related() would force a fresh query per recipe).
-        for ing in self.ingredients.all():
-            item = ing.inventory_item
-            qty = convert(Decimal(ing.quantity), ing.unit_code, item.unit)
-            total += (qty * Decimal(item.cost or 0)).quantize(Decimal("0.01"))
-        self._ingredient_cost_cache = total
-        return total
-
-    def total_cost(self):
-        cached = getattr(self, "_total_cost_cache", None)
-        if cached is not None:
-            return cached
-        total = self.ingredient_cost() + self.overhead_cost()
-        self._total_cost_cache = total
-        return total
+    def total_cost(self, book=None):
+        cost = self.ingredient_cost(book)
+        return None if cost is None else cost + self.overhead_cost()
 
     def profit_amount(self):
-        from decimal import Decimal
-
         sell = Decimal(self.selling_price or 0)
-        if sell <= 0:
+        cost = self.total_cost()
+        if sell <= 0 or cost is None:
             return None
-        return sell - self.total_cost()
+        return sell - cost
 
 
 class RecipeIngredient(TimeStampedModel):
@@ -86,8 +80,6 @@ class RecipeIngredient(TimeStampedModel):
     note = models.CharField(max_length=80, blank=True)
 
     def resolved_wastage(self):
-        from decimal import Decimal
-
         if self.wastage_qty and self.wastage_qty > 0:
             return Decimal(self.wastage_qty)
         if self.wastage_pct and self.wastage_pct > 0:

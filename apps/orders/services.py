@@ -1,83 +1,210 @@
-from decimal import Decimal
+import re
+from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
+from django.db.models import BigIntegerField, Max
+from django.db.models.functions import Cast, Substr
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
-from apps.common.realtime import publish
-from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderItem, OrderItemModifier
+from apps.accounting import books
+from apps.common.realtime import publish_on_commit
+from apps.meal_plans import services as meal_plans
+from apps.meal_plans.models import MealSubscription
+from apps.notifications.services import notify
+from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderItem, OrderItemModifier, OrderPayment
+from apps.orders.payments import already_recorded, read_lines, record, refresh
+from apps.orders.stock import check_stock, consume_order_stock, release_order_stock
+from apps.orders.tax import dish_rate, tax_breakdown
+from apps.printing import services as printing
 
 
-def _tax_rate(restaurant):
-    settings_obj = getattr(restaurant, "settings", None)
-    if settings_obj:
-        return Decimal(settings_obj.tax_rate) / Decimal("100")
-    return Decimal("0.05")
+def _require_same_restaurant(model, pk, restaurant, label):
+    """Reject foreign keys that belong to another restaurant (or do not exist)."""
+    if not pk:
+        return None
+    if not model.objects.filter(pk=pk, restaurant=restaurant).exists():
+        raise ValidationError({label: f"{label} does not belong to this restaurant"})
+    return pk
+
+
+def _decimal(value, label):
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        number = None
+    if number is None or not number.is_finite():
+        raise ValidationError({label: f"{label} must be a number"})
+    return number
+
+
+def _charge(data, label):
+    """Discounts and fees can never be negative."""
+    amount = _decimal(data.get(label) or 0, label)
+    if amount < 0:
+        raise ValidationError({label: f"{label} cannot be negative"})
+    return amount
+
+
+def _quantity(row):
+    value = row.get("quantity")
+    quantity = _decimal(1 if value is None else value, "quantity")
+    if quantity <= 0:
+        raise ValidationError({"quantity": "Quantity must be more than zero"})
+    return quantity
+
+
+def _priced_line(restaurant, row):
+    """Use the menu's price and name. Ignore the price sent by the client."""
+    from apps.menu.models import MenuItem, MenuModifierOption
+
+    pk = row.get("menu_item")
+    if not pk:
+        raise ValidationError({"menu_item": "Each line must be a menu item"})
+    item = (
+        MenuItem.objects.filter(pk=pk, restaurant=restaurant, deleted_at__isnull=True)
+        .prefetch_related("components__item")
+        .first()
+    )
+    if item is None:
+        raise ValidationError({"menu_item": "menu_item does not belong to this restaurant"})
+    if not item.is_available:
+        raise ValidationError({"menu_item": f"{item.name} is not available"})
+    if item.is_combo:
+        off = [p.item.name for p in item.components.all() if p.item.deleted_at or not p.item.is_available]
+        if off:
+            raise ValidationError({"menu_item": f"{item.name} is not available because {', '.join(off)} is sold out"})
+    modifiers = []
+    for mod in row.get("modifiers") or []:
+        name = (mod.get("name") or "").strip()
+        option = (
+            MenuModifierOption.objects.filter(group__item=item, name__iexact=name)
+            .filter(group__restaurant=restaurant)
+            .first()
+        )
+        if option is None:
+            raise ValidationError({"modifiers": f"Unknown modifier for {item.name}"})
+        modifiers.append((option.name, option.price))
+    return item, modifiers
 
 
 def compute_totals(order: Order):
+    """Total the bill. Each line keeps the rate it was sold at."""
     subtotal = Decimal("0")
+    lines = []
     for item in order.items.all().prefetch_related("modifiers"):
-        line = item.unit_price * item.quantity
-        for mod in item.modifiers.all():
-            line += mod.price * item.quantity
+        line = (item.unit_price + sum((mod.price for mod in item.modifiers.all()), Decimal("0"))) * item.quantity
+        lines.append((item.tax_rate, line))
         subtotal += line
-    settings_obj = getattr(order.restaurant, "settings", None)
-    tax_inclusive = bool(settings_obj and settings_obj.tax_inclusive)
-    taxable = max(subtotal - order.discount, Decimal("0"))
-    rate = _tax_rate(order.restaurant)
-    if tax_inclusive:
-        tax = taxable - (taxable / (Decimal("1") + rate))
-        total = taxable + order.delivery_fee + order.packaging_fee
-    else:
-        tax = (taxable * rate).quantize(Decimal("0.01"))
-        total = taxable + tax + order.delivery_fee + order.packaging_fee
+    rows = tax_breakdown(lines, order.discount, order.tax_inclusive)
+    tax = sum((row["tax"] for row in rows), Decimal("0"))
+    taxable = sum((row["taxable"] for row in rows), Decimal("0"))
     order.subtotal = subtotal
     order.tax = tax
-    order.total = total
-    order.save(update_fields=["subtotal", "tax", "total", "updated_at"])
+    order.tax_lines = [{name: str(value) for name, value in row.items()} for row in rows]
+    order.total = taxable + tax + order.delivery_fee + order.packaging_fee
+    order.save(update_fields=["subtotal", "tax", "tax_lines", "total", "updated_at"])
     return order
 
 
 def next_order_number(restaurant):
+    """Next number after the highest one in use. Call inside a transaction.
+
+    Locking the restaurant row makes simultaneous orders wait their turn. Counting
+    rows instead would repeat a number after any order is deleted.
+    """
+    from apps.restaurants.models import Restaurant
+
+    Restaurant.objects.select_for_update(no_key=True).get(pk=restaurant.pk)
     prefix = restaurant.order_prefix or "BB"
-    count = Order.objects.filter(restaurant=restaurant).count() + 1
-    return f"{prefix}-{1000 + count}"
+    highest = (
+        Order.objects.filter(restaurant=restaurant, number__regex=rf"^{re.escape(prefix)}-[0-9]{{1,15}}$")
+        .annotate(sequence=Cast(Substr("number", len(prefix) + 2), BigIntegerField()))
+        .aggregate(highest=Max("sequence"))["highest"]
+    )
+    return f"{prefix}-{max(highest or 0, 1000) + 1}"
 
 
 @transaction.atomic
-def create_order(*, restaurant, user, data: dict) -> Order:
-    items_data = data.pop("items", [])
+def create_order(*, restaurant, user, data: dict, agreed_total=None) -> Order:
+    """`agreed_total` is a price settled beforehand, GST included, such as one meal of a subscription."""
+    from apps.customers.models import RestaurantCustomer
+    from apps.orders.models import DiningTable, TableSession
+    from apps.restaurants.models import Restaurant
+
+    if data.get("request_id"):
+        # Wait for an identical request that is still being saved, then return its order.
+        Restaurant.objects.select_for_update(no_key=True).get(pk=restaurant.pk)
+        earlier = Order.objects.filter(restaurant=restaurant, request_id=data["request_id"]).first()
+        if earlier and earlier.created_by_id != getattr(user, "pk", None):
+            raise ValidationError({"detail": "This order was already sent by someone else"})
+        if earlier:
+            return earlier
+    items_data = data.pop("items", None) or []
+    if not items_data:
+        raise ValidationError({"items": "Add at least one item"})
+    quantities = [_quantity(row) for row in items_data]
+    discount = _charge(data, "discount")
+    delivery_fee = _charge(data, "delivery_fee")
+    packaging_fee = _charge(data, "packaging_fee")
+    session_id = _require_same_restaurant(TableSession, data.get("session"), restaurant, "session")
+    table_id = _require_same_restaurant(DiningTable, data.get("table"), restaurant, "table")
+    if session_id and not table_id:
+        table_id = TableSession.objects.values_list("table_id", flat=True).get(pk=session_id)
+    customer_id = _require_same_restaurant(RestaurantCustomer, data.get("customer"), restaurant, "customer")
+    priced = [_priced_line(restaurant, row) for row in items_data]
+    prices = [item.price for item, _ in priced]
+    if agreed_total is not None:
+        prices, discount = meal_plans.share_price(list(zip(prices, quantities)), agreed_total)
     order = Order.objects.create(
         restaurant=restaurant,
         created_by=user,
         number=data.get("number") or next_order_number(restaurant),
         order_type=data["order_type"],
         channel=data.get("channel", Order.Channel.POS),
-        session_id=data.get("session"),
-        table_id=data.get("table"),
-        customer_id=data.get("customer"),
+        session_id=session_id,
+        table_id=table_id,
+        customer_id=customer_id,
         customer_name=data.get("customer_name") or "",
         customer_phone=data.get("customer_phone") or "",
         notes=data.get("notes") or "",
-        discount=Decimal(data.get("discount") or 0),
-        delivery_fee=Decimal(data.get("delivery_fee") or 0),
-        packaging_fee=Decimal(data.get("packaging_fee") or 0),
+        request_id=data.get("request_id"),
+        discount=discount,
+        delivery_fee=delivery_fee,
+        packaging_fee=packaging_fee,
         payment_mode=data.get("payment_mode") or "",
         delivery_address=data.get("delivery_address") or "",
         status=data.get("status") or Order.Status.PENDING,
+        tax_inclusive=agreed_total is not None
+        or bool(getattr(getattr(restaurant, "settings", None), "tax_inclusive", False)),
     )
-    for row in items_data:
+    for row, quantity, price, (item, modifiers) in zip(items_data, quantities, prices, priced):
         oi = OrderItem.objects.create(
             order=order,
-            menu_item_id=row.get("menu_item"),
-            name=row["name"],
-            quantity=Decimal(row.get("quantity") or 1),
-            unit_price=Decimal(row["unit_price"]),
+            menu_item=item,
+            name=item.name,
+            quantity=quantity,
+            unit_price=price,
+            tax_rate=dish_rate(item, restaurant),
+            hsn_code=item.hsn_code,
             notes=row.get("notes") or "",
-            station=row.get("station") or "",
+            station=item.station or row.get("station") or "",
+            components=[
+                {
+                    "name": part.item.name,
+                    "quantity": str(part.quantity.normalize()) if part.quantity % 1 else str(int(part.quantity)),
+                    "station": part.item.station,
+                }
+                for part in (item.components.all() if item.is_combo else [])
+            ],
         )
-        for mod in row.get("modifiers") or []:
-            OrderItemModifier.objects.create(item=oi, name=mod["name"], price=Decimal(mod.get("price") or 0))
+        for name, price in modifiers:
+            OrderItemModifier.objects.create(item=oi, name=name, price=price)
     compute_totals(order)
+    if data.get("reward"):
+        _use_reward(order, data["reward"])
+    check_stock(order)
+    books.post("order", order, user)
     # Delivery orders get a job so Growth → Delivery + delivery-done customers stay in sync
     if order.order_type == Order.Type.DELIVERY:
         from apps.delivery.models import DeliveryJob
@@ -91,13 +218,37 @@ def create_order(*, restaurant, user, data: dict) -> Order:
             },
         )
         if order.customer_id:
-            from apps.customers.models import RestaurantCustomer
-
             RestaurantCustomer.objects.filter(pk=order.customer_id, source=RestaurantCustomer.Source.WALK_IN).update(
                 source=RestaurantCustomer.Source.DELIVERY
             )
-    publish(f"orders_{restaurant.id}", "order.created", {"id": str(order.id), "number": order.number})
+    publish_on_commit(f"orders_{restaurant.id}", "order.created", {"id": str(order.id), "number": order.number})
     return order
+
+
+def _use_reward(order: Order, reward_id):
+    from apps.loyalty.models import Reward
+    from apps.loyalty.services import use_reward
+
+    reward = Reward.objects.filter(restaurant=order.restaurant, pk=reward_id).select_related("menu_item").first()
+    if reward is None:
+        raise ValidationError({"reward": "This reward was not found"})
+    order.discount += use_reward(order, reward)
+    order.save(update_fields=["discount", "updated_at"])
+    compute_totals(order)
+
+
+def _lock(order: Order):
+    """Hold the order row and read its current state, so two screens cannot clash."""
+    Order.objects.select_for_update(no_key=True).get(pk=order.pk)
+    order.refresh_from_db(
+        fields=["status", "payment_status", "payment_mode", "amount_paid", "returned_amount", "total", "on_credit"]
+    )
+
+
+def _publish_order(order: Order):
+    payload = {"id": str(order.id), "status": order.status, "payment_status": order.payment_status}
+    publish_on_commit(f"order_{order.id}", "order.updated", payload)
+    publish_on_commit(f"orders_{order.restaurant_id}", "order.updated", payload)
 
 
 def maybe_earn_loyalty(order: Order):
@@ -108,55 +259,344 @@ def maybe_earn_loyalty(order: Order):
         return None
     if not order.customer_id:
         return None
-    from apps.loyalty.models import LoyaltyLedger
-    from apps.loyalty.services import earn_points, points_for_order
+    from apps.loyalty.services import earn_for_order
 
-    already = LoyaltyLedger.objects.filter(
-        restaurant=order.restaurant,
-        customer_id=order.customer_id,
-        kind=LoyaltyLedger.Kind.EARNED,
-        reference=str(order.id),
-    ).exists()
-    if already:
-        return None
-    pts = points_for_order(order.restaurant, order.total)
-    if pts <= 0:
-        return None
-    return earn_points(
-        order.customer,
-        pts,
-        restaurant=order.restaurant,
-        reference=str(order.id),
-        note=f"Order {order.number}",
-    )
+    return earn_for_order(order)
 
 
 @transaction.atomic
 def send_kot(order: Order, user=None):
+    """Send items the kitchen has not seen yet.
+
+    Sending again (a reprint, a double tap, a retry) returns the existing ticket
+    instead of asking the kitchen to cook the order twice.
+    """
+    _lock(order)
+    if order.status == Order.Status.CANCELLED:
+        raise ValidationError({"detail": "This order is cancelled"})
+    sent = KitchenTicketItem.objects.filter(ticket__order=order).values("order_item_id")
+    new_items = list(order.items.exclude(pk__in=sent).prefetch_related("modifiers"))
+    if not new_items:
+        ticket = order.tickets.order_by("-created_at").first()
+        if ticket is None:
+            raise ValidationError({"detail": "This order has no items"})
+        return ticket
     ticket = KitchenTicket.objects.create(
         restaurant=order.restaurant,
         created_by=user,
         order=order,
-        note=order.notes,
+        note=order.notes[:255],
     )
-    for item in order.items.all():
-        KitchenTicketItem.objects.create(
-            ticket=ticket,
-            order_item=item,
-            name=item.name,
-            quantity=item.quantity,
-            station=item.station,
-            instructions=item.notes,
-        )
+    for item in new_items:
+        # Each part of a combo is its own line, so it reaches the station that cooks it.
+        parts = [(f"{c['name']} ({item.name})", item.quantity * Decimal(c["quantity"]), c["station"]) for c in item.components]
+        for name, quantity, station in parts or [(item.name, item.quantity, item.station)]:
+            KitchenTicketItem.objects.create(
+                ticket=ticket,
+                order_item=item,
+                name=name[:160],
+                quantity=quantity,
+                station=station or item.station,
+                instructions=", ".join(filter(None, [item.notes, *(m.name for m in item.modifiers.all())]))[:255],
+            )
         item.kitchen_status = "queued"
         item.save(update_fields=["kitchen_status"])
+    consume_order_stock(order, user)
     if order.status == Order.Status.PENDING:
         order.status = Order.Status.CONFIRMED
         order.save(update_fields=["status", "updated_at"])
     payload = {"id": str(ticket.id), "order_id": str(order.id), "number": order.number}
-    publish(f"kitchen_{order.restaurant_id}", "kitchen.ticket", payload)
-    publish(f"orders_{order.restaurant_id}", "order.updated", payload)
+    publish_on_commit(f"kitchen_{order.restaurant_id}", "kitchen.ticket", payload)
+    publish_on_commit(f"orders_{order.restaurant_id}", "order.updated", payload)
     if order.session_id:
-        publish(f"table_session_{order.session_id}", "order.updated", payload)
-    publish(f"order_{order.id}", "order.updated", {"status": order.status})
+        publish_on_commit(f"table_session_{order.session_id}", "order.updated", payload)
+    publish_on_commit(f"order_{order.id}", "order.updated", {"status": order.status})
+    printing.ticket_sent(ticket, user)
+    return ticket
+
+
+@transaction.atomic
+def collect_payment(
+    order: Order, payment_mode="", user=None, *, payments=None, request_id=None, on_credit=False, customer=None
+):
+    """Take one or more payments. With no amounts, the whole balance is paid by `payment_mode`.
+
+    The order is finished when nothing is left to pay, or when `on_credit` puts the rest on
+    the customer's account.
+    """
+    if on_credit:
+        customer = _credit_customer(order, customer)
+    _lock(order)
+    if already_recorded(order, request_id) or (on_credit and order.on_credit):
+        return order
+    if order.status == Order.Status.CANCELLED:
+        raise ValidationError({"detail": "This order is cancelled and cannot be paid"})
+    if order.payment_status in (Order.PaymentStatus.PAID, Order.PaymentStatus.REFUNDED):
+        raise ValidationError({"detail": f"This order is already {order.get_payment_status_display().lower()}"})
+    balance = order.balance
+    lines = read_lines(
+        payments,
+        whole=Decimal("0") if on_credit else balance,
+        method=payment_mode or order.payment_mode,
+        limit=balance,
+        limit_message=f"That is more than the ₹{balance} left to pay",
+    )
+    consume_order_stock(order, user)
+    record(order, lines, kind=OrderPayment.Kind.PAYMENT, user=user, request_id=request_id)
+    if on_credit and order.balance:
+        _put_on_credit(order, customer)
+    finish_if_paid(order, user)
+    if not order.balance or order.on_credit:
+        printing.bill_paid(order, user)
+    return order
+
+
+def _credit_customer(order, customer):
+    """Lock the customer before the order, the same way round as when they pay."""
+    from apps.customers.credit import lock_customer
+    from apps.customers.models import RestaurantCustomer
+
+    pk = customer or order.customer_id
+    found = RestaurantCustomer.objects.filter(pk=pk, restaurant=order.restaurant, deleted_at__isnull=True).first()
+    if found is None:
+        raise ValidationError({"customer": "Choose the customer who will pay later"})
+    return lock_customer(found)
+
+
+def _put_on_credit(order, customer):
+    from apps.customers.credit import check_credit
+
+    already_theirs = order.balance if order.customer_id == customer.pk else Decimal("0")
+    try:
+        check_credit(customer, order.balance - already_theirs)
+    except ValueError as exc:
+        raise ValidationError({"detail": str(exc)}) from exc
+    order.customer = customer
+    order.customer_name = order.customer_name or customer.name
+    order.customer_phone = order.customer_phone or customer.phone
+    order.on_credit = True
+    order.save(update_fields=["customer", "customer_name", "customer_phone", "on_credit", "updated_at"])
+
+
+def finish_if_paid(order: Order, user=None):
+    """Close an order that is settled. One left on credit is closed too, and stays unpaid."""
+    if not order.balance or order.on_credit:
+        if not order.balance:
+            # A bill of ₹0 has no payment, but it is settled.
+            order.payment_status = Order.PaymentStatus.PAID
+        if order.order_type == Order.Type.DINE_IN or order.status in (
+            Order.Status.READY,
+            Order.Status.PICKED_UP,
+            Order.Status.SERVED,
+        ):
+            order.status = Order.Status.COMPLETED
+        order.save(update_fields=["payment_status", "status", "updated_at"])
+    maybe_earn_loyalty(order)
+    _publish_order(order)
+
+
+def _back_to_subscription(pk, taken, amount=None):
+    paid, meals = taken
+    amount = paid if amount is None else amount
+    # A part refund, say for one spoiled dish, returns its value but not a whole meal.
+    return {
+        "method": meal_plans.METHOD,
+        "subscription": MealSubscription.objects.get(pk=pk),
+        "amount": amount,
+        "meals": meals if amount == paid else 0,
+    }
+
+
+def _split_refund(order, refunds, method):
+    """What came from a subscription goes back to it, never out as cash."""
+    taken = meal_plans.paid_from(order)
+    if not taken:
+        return refunds, method
+    in_money = order.amount_paid - sum((amount for amount, _ in taken.values()), Decimal("0"))
+    if not refunds:
+        refunds = [{"method": method, "amount": in_money}] if in_money else []
+        return refunds + [_back_to_subscription(*row) for row in taken.items()], method
+    lines, cash = [], Decimal("0")
+    for line in refunds:
+        if (line.get("method") or "").strip() != meal_plans.METHOD:
+            cash += line["amount"]
+            lines.append(line)
+            continue
+        left = line["amount"]
+        for pk, (paid, meals) in taken.items():
+            part = min(left, paid)
+            if part > 0:
+                lines.append(_back_to_subscription(pk, (paid, meals), part))
+                left -= part
+        if left:
+            raise ValidationError({"detail": f"₹{left} of that was not paid from a subscription"})
+    if cash > in_money:
+        raise ValidationError(
+            {"detail": f"Only ₹{in_money} was paid in money. Give the rest back to the subscription"}
+        )
+    return lines, method
+
+
+@transaction.atomic
+def refund_order(order: Order, *, refunds=None, method="", reason="", user=None, request_id=None):
+    """Give money back.
+
+    On a cancelled order this returns what was paid. On any other order it also lowers the
+    sale, for example when one dish was spoiled.
+    """
+    _lock(order)
+    if already_recorded(order, request_id):
+        return order
+    refunds, method = _split_refund(order, refunds, method)
+    if order.amount_paid <= 0:
+        raise ValidationError({"detail": "There is no payment to give back on this order"})
+    cancelled = order.status == Order.Status.CANCELLED
+    if not cancelled and not reason.strip():
+        raise ValidationError({"reason": "Say why the money is being given back"})
+    lines = read_lines(
+        refunds,
+        whole=order.amount_paid,
+        method=method,
+        limit=order.amount_paid,
+        limit_message=f"Only ₹{order.amount_paid} was paid on this order",
+    )
+    record(
+        order,
+        lines,
+        kind=OrderPayment.Kind.REFUND,
+        user=user,
+        request_id=request_id,
+        note=reason.strip(),
+        lowers_sale=not cancelled,
+    )
+    if not cancelled:
+        books.post("order", order, user)
+    _publish_order(order)
+    return order
+
+
+@transaction.atomic
+def cancel_order(order: Order, *, by_customer=False, user=None):
+    _lock(order)
+    if order.status == Order.Status.CANCELLED:
+        return order
+    if by_customer:
+        started = order.tickets.exclude(stage=KitchenTicket.Stage.NEW).exists()
+        waiting = order.status in (Order.Status.PENDING, Order.Status.CONFIRMED)
+        if started or not waiting or order.payment_status != Order.PaymentStatus.UNPAID:
+            raise ValidationError(
+                {"detail": "This order can no longer be cancelled here. Please call the restaurant."}
+            )
+    release_order_stock(order, user)
+    order.status = Order.Status.CANCELLED
+    order.cancelled_at = timezone.now()
+    order.save(update_fields=["status", "cancelled_at", "updated_at"])
+    refresh(order)
+    from apps.loyalty.services import undo_order
+
+    undo_order(order)
+    # Meals go back to the subscription at once. Money waits for someone to hand it over.
+    meals = [_back_to_subscription(*row) for row in meal_plans.paid_from(order).items()]
+    if meals:
+        record(order, meals, kind=OrderPayment.Kind.REFUND, user=user, note="Order cancelled")
+    books.post("order", order, user)
+    from apps.delivery.models import DeliveryJob
+
+    DeliveryJob.objects.filter(order=order).exclude(status=DeliveryJob.Status.DELIVERED).update(
+        status=DeliveryJob.Status.CANCELLED
+    )
+    _publish_order(order)
+    publish_on_commit(f"kitchen_{order.restaurant_id}", "kitchen.updated", {"order_id": str(order.id)})
+    printing.order_cancelled(order, user)
+    if by_customer:
+        notify(
+            order.restaurant,
+            "order_cancelled",
+            f"Order {order.number} was cancelled",
+            f"{order.customer_name or 'The customer'} cancelled it in the app. Do not prepare it.",
+            key=f"order:{order.pk}:cancelled",
+        )
+    else:
+        tell_customer(order)
+    return order
+
+
+# What a customer hears about an order they placed in the app.
+_CUSTOMER_NEWS = {
+    Order.Status.PREPARING: "is being prepared",
+    Order.Status.READY: "is ready",
+    Order.Status.OUT_FOR_DELIVERY: "is on the way",
+    Order.Status.CANCELLED: "was cancelled by the restaurant",
+}
+
+
+def tell_customer(order: Order):
+    news = _CUSTOMER_NEWS.get(order.status)
+    placed_online = order.channel in (Order.Channel.PWA, Order.Channel.QR)
+    if not news or not placed_online or not order.customer_id or not order.customer.user_id:
+        return
+    notify(
+        order.restaurant,
+        "order_update",
+        f"Your order {order.number} {news}",
+        order.restaurant.name,
+        user=order.customer.user,
+        link=f"/orders/{order.number}",
+        key=f"order:{order.pk}:{order.status}",
+    )
+
+
+@transaction.atomic
+def change_status(order: Order, status: str, user=None):
+    """Move an order along by hand. Cancelling has its own function."""
+    _lock(order)
+    if order.status == Order.Status.CANCELLED:
+        raise ValidationError({"detail": "This order is cancelled"})
+    order.status = status
+    order.save(update_fields=["status", "updated_at"])
+    if status == Order.Status.COMPLETED:
+        consume_order_stock(order, user)
+        maybe_earn_loyalty(order)
+        # Mark linked delivery job delivered when order completes
+        from apps.delivery.models import DeliveryJob
+
+        DeliveryJob.objects.filter(order=order).update(status=DeliveryJob.Status.DELIVERED)
+    _publish_order(order)
+    tell_customer(order)
+    return order
+
+
+# A kitchen screen may move an order forward to here, never back from a later state.
+_KITCHEN_CAN_UPDATE = (
+    Order.Status.PENDING,
+    Order.Status.CONFIRMED,
+    Order.Status.PREPARING,
+    Order.Status.READY,
+)
+
+
+@transaction.atomic
+def advance_ticket(ticket: KitchenTicket, stage: str):
+    if stage not in KitchenTicket.Stage.values:
+        raise ValidationError({"stage": "Invalid stage"})
+    order = ticket.order
+    _lock(order)
+    if order.status == Order.Status.CANCELLED:
+        raise ValidationError({"detail": "This order was cancelled. Do not prepare it."})
+    ticket.stage = stage
+    ticket.save(update_fields=["stage", "updated_at"])
+    status = {
+        KitchenTicket.Stage.PREPARING: Order.Status.PREPARING,
+        KitchenTicket.Stage.READY: Order.Status.READY,
+    }.get(stage)
+    if stage == KitchenTicket.Stage.COMPLETED and order.order_type == Order.Type.DINE_IN:
+        status = Order.Status.SERVED
+    if status and order.status in _KITCHEN_CAN_UPDATE:
+        order.status = status
+        order.save(update_fields=["status", "updated_at"])
+        tell_customer(order)
+    publish_on_commit(
+        f"kitchen_{ticket.restaurant_id}", "kitchen.updated", {"id": str(ticket.id), "stage": stage}
+    )
+    _publish_order(order)
     return ticket

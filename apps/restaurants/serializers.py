@@ -1,13 +1,32 @@
+import re
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from apps.billing.models import CatalogModule, RestaurantModule
 from apps.restaurants.models import Restaurant, RestaurantMembership, RestaurantSettings, Role
 
 
+def clean_gstin(value):
+    value = value.strip().upper()
+    if value and not re.fullmatch(r"[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]", value):
+        raise serializers.ValidationError("A GSTIN has 15 characters, like 32ABCDE1234F1Z5")
+    return value
+
+
 class SettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = RestaurantSettings
         exclude = ("id", "restaurant", "created_at", "updated_at")
+        # The books are started from Accounting, with the counted balances.
+        read_only_fields = ("books_started_at",)
+        extra_kwargs = {
+            name: {"min_value": Decimal("0"), "max_value": Decimal("100")}
+            for name in ("tax_rate", "target_food_cost_pct", "min_margin_pct", "cost_rise_alert_pct", "waste_alert_pct")
+        }
+
+    def validate_gstin(self, value):
+        return clean_gstin(value)
 
 
 class RestaurantSerializer(serializers.ModelSerializer):
@@ -94,20 +113,39 @@ class MembershipWriteSerializer(serializers.ModelSerializer):
 class MembershipReadSerializer(serializers.ModelSerializer):
     email = serializers.EmailField(source="user.email")
     name = serializers.CharField(source="user.name")
+    phone = serializers.CharField(source="user.phone")
     role_code = serializers.CharField(source="role.code")
     role_name = serializers.CharField(source="role.name")
+    has_usable_password = serializers.SerializerMethodField()
 
     class Meta:
         model = RestaurantMembership
-        fields = ("id", "user", "email", "name", "role", "role_code", "role_name", "is_active")
+        fields = (
+            "id",
+            "user",
+            "email",
+            "name",
+            "phone",
+            "role",
+            "role_code",
+            "role_name",
+            "is_active",
+            "has_usable_password",
+            "created_at",
+            "updated_at",
+        )
+
+    def get_has_usable_password(self, obj):
+        return bool(obj.user.has_usable_password())
 
 
 class RoleSerializer(serializers.ModelSerializer):
     permissions = serializers.SerializerMethodField()
+    system = serializers.BooleanField(source="is_system", read_only=True)
 
     class Meta:
         model = Role
-        fields = ("id", "code", "name", "description", "permissions")
+        fields = ("id", "code", "name", "description", "permissions", "system", "is_system")
 
     def get_permissions(self, obj):
         return [f"{p.scope}:{p.action}" for p in obj.permissions.all()]

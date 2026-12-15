@@ -97,6 +97,9 @@ class RegisterSerializer(serializers.Serializer):
     restaurant_type = serializers.CharField(required=False, allow_blank=True)
     address = serializers.CharField(required=False, allow_blank=True)
     owner_name = serializers.CharField(required=False, allow_blank=True)
+    module_codes = serializers.ListField(
+        child=serializers.CharField(), required=False, allow_empty=True
+    )
 
     def validate_email(self, value):
         if User.objects.filter(email__iexact=value).exists():
@@ -117,13 +120,32 @@ class LoginSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         ident = attrs["identifier"].strip()
+        password = attrs["password"]
         user = User.objects.filter(email__iexact=ident).first()
         if not user:
             user = User.objects.filter(phone=ident).first()
-        if not user or not user.check_password(attrs["password"]):
-            raise serializers.ValidationError("Invalid credentials")
+        digits = "".join(c for c in ident if c.isdigit())[-10:]
+        if not user and "@" not in ident and len(digits) == 10:
+            # The same number typed with or without spaces and +91.
+            found = list(User.objects.filter(phone__endswith=digits)[:2])
+            user = found[0] if len(found) == 1 else None
+        if not user:
+            raise serializers.ValidationError(
+                "No account found for that email or mobile number."
+            )
         if not user.is_active:
-            raise serializers.ValidationError("Account disabled")
+            raise serializers.ValidationError(
+                "This account is disabled. Contact support if you need help."
+            )
+        if not user.has_usable_password():
+            raise serializers.ValidationError(
+                "Your password isn’t set yet. Open the invite link from your email "
+                "(or use Forgot password) to create one, then sign in."
+            )
+        if not user.check_password(password):
+            raise serializers.ValidationError(
+                "Incorrect password. Try again, or use Forgot password to reset it."
+            )
         attrs["user"] = user
         return attrs
 

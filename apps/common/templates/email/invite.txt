@@ -1,0 +1,15 @@
+Hi {{ name }},
+
+Your {{ brand_name }} workspace for {{ restaurant_name }} is ready.
+
+Open this magic link to set your password and sign in:
+{{ cta_url }}
+
+{% if monthly_credit %}Welcome credit: ₹{{ monthly_credit }} (one month of your enabled modules).
+{% endif %}
+App: {{ app_url }}
+
+This link expires after a short time and can be used once.
+
+— {{ brand_name }}
+{% if support_email %}Support: {{ support_email }}{% endif %}

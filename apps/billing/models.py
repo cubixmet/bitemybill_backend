@@ -35,6 +35,7 @@ class WalletTransaction(TimeStampedModel):
         TOP_UP = "top_up", "Top-up"
         REFUND = "refund", "Refund"
         ADJUSTMENT = "adjustment", "Adjustment"
+        COUPON = "coupon", "Coupon"
         USAGE_DEBIT = "usage_debit", "Usage debit"
         DUES_RECOVERY = "dues_recovery", "Dues recovery"
 
@@ -97,3 +98,40 @@ class SetupRequest(TimeStampedModel):
     monthly_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     restaurant_type = models.CharField(max_length=80, blank=True)
     kind = models.CharField(max_length=20, default="setup")  # setup | contact
+
+
+class BillingCoupon(TimeStampedModel):
+    class Kind(models.TextChoices):
+        FIXED = "fixed", "Fixed amount"
+        MONTHS_OF_ENABLED = "months_of_enabled", "Months of enabled modules"
+
+    code = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=120, blank=True)
+    kind = models.CharField(max_length=32, choices=Kind.choices, default=Kind.MONTHS_OF_ENABLED)
+    fixed_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    months = models.PositiveSmallIntegerField(default=1)
+    max_redemptions = models.PositiveIntegerField(null=True, blank=True)
+    per_restaurant_once = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True)
+    starts_at = models.DateTimeField(null=True, blank=True)
+    ends_at = models.DateTimeField(null=True, blank=True)
+    auto_apply_on_provision = models.BooleanField(default=False)
+
+    def __str__(self):
+        return self.code
+
+
+class CouponRedemption(TimeStampedModel):
+    coupon = models.ForeignKey(BillingCoupon, on_delete=models.CASCADE, related_name="redemptions")
+    restaurant = models.ForeignKey(
+        "restaurants.Restaurant", on_delete=models.CASCADE, related_name="coupon_redemptions"
+    )
+    redeemed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    amount_credited = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["coupon", "restaurant"], name="uniq_coupon_restaurant_redemption"),
+        ]

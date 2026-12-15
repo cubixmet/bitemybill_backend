@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -7,7 +8,7 @@ from rest_framework.response import Response
 from apps.common.audit import log_action
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
-from apps.inventory.services import convert
+from apps.inventory.units import UnitBook
 from apps.production.models import ProductionBatch, Recipe, RecipeIngredient
 from apps.production.services import complete_batch, record_balance_waste
 
@@ -29,16 +30,10 @@ def _membership_can(request, scope: str, action: str) -> bool:
     return membership.has_permission(scope, action)
 
 
-def _line_ingredient_cost(ing: RecipeIngredient) -> Decimal:
-    item = ing.inventory_item
-    qty = convert(Decimal(ing.quantity), ing.unit_code, item.unit)
-    return (qty * Decimal(item.cost or 0)).quantize(Decimal("0.01"))
-
-
 class IngredientSerializer(serializers.ModelSerializer):
     item_name = serializers.CharField(source="inventory_item.name", read_only=True)
     item_unit_cost = serializers.DecimalField(
-        source="inventory_item.cost", max_digits=12, decimal_places=2, read_only=True
+        source="inventory_item.cost", max_digits=16, decimal_places=6, read_only=True
     )
     resolved_wastage = serializers.SerializerMethodField()
     estimated_cost = serializers.SerializerMethodField()
@@ -59,12 +54,38 @@ class IngredientSerializer(serializers.ModelSerializer):
             "estimated_cost",
             "note",
         )
+        extra_kwargs = {
+            "quantity": {"min_value": Decimal("0.0001")},
+            "wastage_qty": {"min_value": Decimal("0")},
+            "wastage_pct": {"min_value": Decimal("0"), "max_value": Decimal("100")},
+        }
+
+    def validate(self, attrs):
+        # A PATCH skips the usual check, but every line is saved whole.
+        missing = [name for name in ("inventory_item", "quantity", "unit_code") if name not in attrs]
+        if missing:
+            raise serializers.ValidationError({name: "This field is required" for name in missing})
+        try:
+            UnitBook().factor(attrs["unit_code"], attrs["inventory_item"])
+        except ValueError as exc:
+            raise serializers.ValidationError({"unit_code": str(exc)}) from exc
+        if attrs.get("wastage_qty", 0) > attrs["quantity"]:
+            raise serializers.ValidationError({"wastage_qty": "Wastage cannot be more than the quantity used"})
+        return attrs
 
     def get_resolved_wastage(self, obj):
         return obj.resolved_wastage()
 
     def get_estimated_cost(self, obj):
-        return _line_ingredient_cost(obj)
+        """None when the cost is not entered or the unit does not fit."""
+        item = obj.inventory_item
+        if not item.cost:
+            return None
+        try:
+            qty = self.context["units"].convert(obj.quantity, obj.unit_code, item)
+        except ValueError:
+            return None
+        return (qty * item.cost).quantize(Decimal("0.01"))
 
 
 class RecipeSerializer(serializers.ModelSerializer):
@@ -76,6 +97,8 @@ class RecipeSerializer(serializers.ModelSerializer):
     cost_per_unit = serializers.SerializerMethodField()
     profit_amount = serializers.SerializerMethodField()
     profit_margin_pct = serializers.SerializerMethodField()
+    # Names of ingredients that stop the cost from being worked out.
+    missing_costs = serializers.SerializerMethodField()
     can_view_costs = serializers.SerializerMethodField()
     can_edit_costs = serializers.SerializerMethodField()
 
@@ -103,10 +126,12 @@ class RecipeSerializer(serializers.ModelSerializer):
             "cost_per_unit",
             "profit_amount",
             "profit_margin_pct",
+            "missing_costs",
             "can_view_costs",
             "can_edit_costs",
             "ingredients",
         )
+        extra_kwargs = {"yield_qty": {"min_value": Decimal("0.0001")}}
 
     def _can_view(self):
         request = self.context.get("request")
@@ -129,7 +154,11 @@ class RecipeSerializer(serializers.ModelSerializer):
     def get_ingredient_cost(self, obj):
         if not self._can_view():
             return None
-        return obj.ingredient_cost()
+        return obj.ingredient_cost(self.context["units"])
+
+    def get_missing_costs(self, obj):
+        rows = obj.ingredients.all() if self._can_view() else []
+        return [ing.inventory_item.name for ing in rows if not ing.inventory_item.cost]
 
     def get_overhead_cost(self, obj):
         if not self._can_view():
@@ -145,7 +174,7 @@ class RecipeSerializer(serializers.ModelSerializer):
         if not self._can_view():
             return None
         yq = Decimal(obj.yield_qty or 0)
-        if yq <= 0:
+        if yq <= 0 or obj.total_cost() is None:
             return None
         return (obj.total_cost() / yq).quantize(Decimal("0.01"))
 
@@ -211,9 +240,13 @@ class RecipeSerializer(serializers.ModelSerializer):
         ings = validated.pop("ingredients", None)
         for k, v in validated.items():
             setattr(instance, k, v)
-        instance.save()
-        if ings is not None:
-            self._sync_ingredients(instance, ings)
+        with transaction.atomic():
+            instance.save()
+            if ings is not None:
+                self._sync_ingredients(instance, ings)
+        # Forget the old ingredients and cost, so the reply shows the new ones.
+        getattr(instance, "_prefetched_objects_cache", {}).clear()
+        instance.__dict__.pop("_ingredient_cost_cache", None)
         return instance
 
 
@@ -235,13 +268,22 @@ class BatchSerializer(serializers.ModelSerializer):
             "posted",
             "created_at",
         )
+        # Set only by completing the batch, which is what moves the stock.
+        read_only_fields = ("posted", "actual_qty", "wastage_qty")
+
+    def validate(self, attrs):
+        if self.instance and self.instance.posted and set(attrs) - {"note", "shift", "staff_name"}:
+            raise serializers.ValidationError({"detail": "This batch is completed and its stock is already posted"})
+        if attrs.get("status") == ProductionBatch.Status.COMPLETED:
+            raise serializers.ValidationError({"status": "Use Complete so that stock is updated"})
+        return attrs
 
 
 class RecipeViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "recipes"
     queryset = Recipe.objects.select_related("output_item").prefetch_related(
-        "ingredients__inventory_item", "ingredients__inventory_item__unit"
+        "ingredients__inventory_item__unit", "ingredients__inventory_item__packs"
     )
     serializer_class = RecipeSerializer
     search_fields = ["name"]
@@ -249,6 +291,7 @@ class RecipeViewSet(TenantModelViewSet):
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
         ctx["request"] = self.request
+        ctx["units"] = UnitBook()
         return ctx
 
 
@@ -257,6 +300,11 @@ class BatchViewSet(TenantModelViewSet):
     permission_scope = "production"
     queryset = ProductionBatch.objects.select_related("recipe")
     serializer_class = BatchSerializer
+
+    def perform_destroy(self, instance):
+        if instance.posted:
+            raise serializers.ValidationError({"detail": "This batch has moved stock, so it cannot be deleted"})
+        instance.delete()
 
     @action(detail=True, methods=["post"])
     def complete(self, request, pk=None):

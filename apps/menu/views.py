@@ -1,9 +1,14 @@
-from django.db.models import Prefetch
+from decimal import Decimal
+
+from django.db import transaction
+from django.db.models import Count, Prefetch, Q
 from rest_framework import serializers
 
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
-from apps.menu.models import MenuCategory, MenuItem, MenuModifierGroup, MenuModifierOption
+from apps.inventory.units import UnitBook
+from apps.menu.costing import dish_cost, with_stock_links
+from apps.menu.models import ComboComponent, MenuCategory, MenuItem, MenuModifierGroup, MenuModifierOption
 
 
 class ModifierOptionSerializer(serializers.ModelSerializer):
@@ -20,9 +25,232 @@ class ModifierGroupSerializer(serializers.ModelSerializer):
         fields = ("id", "name", "required", "min_select", "max_select", "options")
 
 
+class MenuCategoryBriefSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MenuCategory
+        fields = ("id", "name", "slug", "emoji", "description", "sort_order", "is_active")
+
+
+class ComboComponentSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = ComboComponent
+        fields = ("item", "name", "quantity")
+        extra_kwargs = {"quantity": {"min_value": Decimal("0.01")}}
+
+
 class MenuItemSerializer(serializers.ModelSerializer):
     modifier_groups = ModifierGroupSerializer(many=True, read_only=True)
-    category_name = serializers.CharField(source="category.name", read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
+    categories = MenuCategoryBriefSerializer(many=True, read_only=True)
+    category_ids = serializers.PrimaryKeyRelatedField(
+        many=True,
+        queryset=MenuCategory.objects.all(),
+        source="categories",
+        required=False,
+        write_only=True,
+    )
+    components = ComboComponentSerializer(many=True, required=False)
+    recipe_name = serializers.CharField(source="recipe.name", read_only=True, default="")
+    stock_item_name = serializers.CharField(source="stock_item.name", read_only=True, default="")
+
+    class Meta:
+        model = MenuItem
+        fields = (
+            "id",
+            "category",
+            "category_name",
+            "categories",
+            "category_ids",
+            "name",
+            "description",
+            "price",
+            "cost",
+            "tax_rate",
+            "hsn_code",
+            "is_available",
+            "is_veg",
+            "prep_minutes",
+            "station",
+            "image_url",
+            "tags",
+            "points",
+            "modifier_groups",
+            "recipe",
+            "recipe_name",
+            "recipe_portion",
+            "stock_item",
+            "stock_item_name",
+            "stock_qty",
+            "stock_unit",
+            "is_combo",
+            "components",
+        )
+        extra_kwargs = {
+            "price": {"min_value": Decimal("0")},
+            "tax_rate": {"min_value": Decimal("0"), "max_value": Decimal("100")},
+            "cost": {"min_value": Decimal("0")},
+            "recipe_portion": {"min_value": Decimal("0.0001")},
+            "stock_qty": {"min_value": Decimal("0.0001")},
+        }
+
+    def to_representation(self, obj):
+        """Adds the worked-out food cost. `cost` stays what the staff typed in."""
+        data = super().to_representation(obj)
+        cost = dish_cost(obj, self.context.setdefault("units", UnitBook()))
+        data.update(food_cost=cost.amount, cost_source=cost.source, can_make=cost.can_make)
+        return data
+
+    def validate(self, attrs):
+        def value(name, default=None):
+            return attrs[name] if name in attrs else getattr(self.instance, name, default)
+
+        is_combo, recipe, stock_item = value("is_combo", False), value("recipe"), value("stock_item")
+        if sum(map(bool, (is_combo, recipe, stock_item))) > 1:
+            raise serializers.ValidationError(
+                {"detail": "Choose one: a recipe, a stock item, or a combo. Using two would take stock twice"}
+            )
+        if stock_item:
+            try:
+                UnitBook().factor(value("stock_unit", ""), stock_item)
+            except ValueError as exc:
+                raise serializers.ValidationError({"stock_unit": str(exc)}) from exc
+        parts = attrs.get("components")
+        if is_combo:
+            if self.instance and self.instance.in_combos.exists():
+                raise serializers.ValidationError({"is_combo": "This dish is part of another combo"})
+            if not parts and (parts is not None or not self.instance or not self.instance.components.exists()):
+                raise serializers.ValidationError({"components": "Add at least one dish to the combo"})
+        if parts:
+            items = [part.get("item") for part in parts]
+            if None in items:
+                raise serializers.ValidationError({"components": "Choose a dish on every line"})
+            if any(item.is_combo or item.deleted_at or item == self.instance for item in items):
+                raise serializers.ValidationError({"components": "A combo can only contain single dishes on the menu"})
+            if len(set(items)) != len(items):
+                raise serializers.ValidationError({"components": "Each dish can be listed once. Change its quantity"})
+        return attrs
+
+    def _apply_components(self, item, parts):
+        if not item.is_combo:
+            parts = []
+        if parts is not None:
+            item.components.all().delete()
+            for part in parts:
+                ComboComponent.objects.create(combo=item, item=part["item"], quantity=part.get("quantity", 1))
+        getattr(item, "_prefetched_objects_cache", {}).pop("components", None)
+
+    def validate_category_ids(self, cats):
+        request = self.context.get("request")
+        restaurant = getattr(request, "restaurant", None) if request else None
+        if restaurant is not None:
+            for cat in cats:
+                if cat.restaurant_id != restaurant.id:
+                    raise serializers.ValidationError("Category belongs to another restaurant")
+        return cats
+
+    def validate_category(self, cat):
+        if cat is None:
+            return cat
+        request = self.context.get("request")
+        restaurant = getattr(request, "restaurant", None) if request else None
+        if restaurant is not None and cat.restaurant_id != restaurant.id:
+            raise serializers.ValidationError("Category belongs to another restaurant")
+        return cat
+
+    def _apply_categories(self, item, categories, primary=None):
+        if categories is not None:
+            item.categories.set(categories)
+            if primary is None and categories:
+                primary = categories[0]
+        elif primary is not None:
+            item.categories.add(primary)
+        if primary is not None:
+            if item.category_id != primary.id:
+                item.category = primary
+                item.save(update_fields=["category", "updated_at"])
+        elif categories is not None:
+            item.sync_primary_category()
+
+    @transaction.atomic
+    def create(self, validated_data):
+        categories = validated_data.pop("categories", None)
+        parts = validated_data.pop("components", [])
+        primary = validated_data.get("category")
+        if primary is None and categories:
+            validated_data["category"] = categories[0]
+            primary = categories[0]
+        item = super().create(validated_data)
+        self._apply_categories(item, categories, primary=primary)
+        self._apply_components(item, parts)
+        return item
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        categories = validated_data.pop("categories", None)
+        parts = validated_data.pop("components", None)
+        primary = validated_data.get("category", serializers.empty)
+        item = super().update(instance, validated_data)
+        self._apply_components(item, parts)
+        if categories is not None:
+            primary_obj = None if primary is serializers.empty else primary
+            self._apply_categories(item, categories, primary=primary_obj)
+        elif primary is not serializers.empty and primary is not None:
+            item.categories.add(primary)
+            if item.category_id != primary.id:
+                item.category = primary
+                item.save(update_fields=["category", "updated_at"])
+        return item
+
+
+class PublicMenuItemSerializer(serializers.ModelSerializer):
+    """What customers and partner sites may see. Never the cost, recipe or stock."""
+
+    modifier_groups = ModifierGroupSerializer(many=True, read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
+    categories = MenuCategoryBriefSerializer(many=True, read_only=True)
+    components = serializers.SerializerMethodField()
+    tax_rate = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MenuItem
+        fields = (
+            "id",
+            "category",
+            "category_name",
+            "categories",
+            "name",
+            "description",
+            "price",
+            "tax_rate",
+            "is_available",
+            "is_veg",
+            "prep_minutes",
+            "station",
+            "image_url",
+            "tags",
+            "points",
+            "modifier_groups",
+            "is_combo",
+            "components",
+        )
+
+    def get_tax_rate(self, obj):
+        """The rate this dish is billed at, after the shop's own settings."""
+        from apps.orders.tax import dish_rate
+
+        return dish_rate(obj, self.context["restaurant"])
+
+    def get_components(self, obj):
+        return [{"name": part.item.name, "quantity": part.quantity} for part in obj.components.all()]
+
+
+class MenuItemNestedSerializer(serializers.ModelSerializer):
+    """Nested under categories — omit recursive categories list weight if needed."""
+
+    modifier_groups = ModifierGroupSerializer(many=True, read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
 
     class Meta:
         model = MenuItem
@@ -46,20 +274,96 @@ class MenuItemSerializer(serializers.ModelSerializer):
 
 
 class MenuCategorySerializer(serializers.ModelSerializer):
-    items = MenuItemSerializer(many=True, read_only=True)
+    items = serializers.SerializerMethodField()
+    item_count = serializers.IntegerField(read_only=True, required=False)
+    slug = serializers.SlugField(required=False, allow_blank=True, max_length=80)
 
     class Meta:
         model = MenuCategory
-        fields = ("id", "name", "slug", "sort_order", "is_active", "items")
+        fields = (
+            "id",
+            "name",
+            "slug",
+            "emoji",
+            "description",
+            "sort_order",
+            "is_active",
+            "item_count",
+            "items",
+        )
+
+    def _unique_slug(self, base: str, restaurant, exclude_id=None) -> str:
+        from django.utils.text import slugify
+
+        root = (slugify(base)[:70] or "category")
+        candidate = root
+        n = 2
+        while True:
+            qs = MenuCategory.objects.filter(restaurant=restaurant, slug=candidate, deleted_at__isnull=True)
+            if exclude_id:
+                qs = qs.exclude(pk=exclude_id)
+            if not qs.exists():
+                return candidate
+            candidate = f"{root}-{n}"
+            n += 1
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        restaurant = getattr(request, "restaurant", None) if request else None
+        name = attrs.get("name") or getattr(self.instance, "name", "") or ""
+        creating = self.instance is None
+        # Keep existing slug on update unless client sends slug (including blank → regenerate).
+        if creating or "slug" in attrs:
+            slug_in = (attrs.get("slug") or "").strip() or name
+            if restaurant is not None:
+                attrs["slug"] = self._unique_slug(
+                    slug_in,
+                    restaurant,
+                    exclude_id=getattr(self.instance, "pk", None),
+                )
+            else:
+                from django.utils.text import slugify
+
+                attrs["slug"] = slugify(slug_in)[:80] or "category"
+        return attrs
+
+    def get_items(self, obj):
+        if self.context.get("include_items") is False:
+            return []
+        request = self.context.get("request")
+        include = True
+        if request is not None:
+            flag = request.query_params.get("include_items", "1")
+            include = flag not in {"0", "false", "False", "no"}
+        if not include:
+            return []
+        # Prefer prefetched M2M; fall back to primary FK relation during transition.
+        qs = getattr(obj, "_prefetched_objects_cache", {}).get("menu_items")
+        if qs is None:
+            qs = obj.menu_items.filter(deleted_at__isnull=True).prefetch_related(
+                Prefetch(
+                    "modifier_groups",
+                    queryset=MenuModifierGroup.objects.prefetch_related("options"),
+                )
+            )
+        return MenuItemNestedSerializer(qs, many=True, context=self.context).data
 
 
 class CategoryViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "menu"
-    queryset = MenuCategory.objects.prefetch_related(
+    queryset = MenuCategory.objects.annotate(
+        item_count=Count(
+            "menu_items",
+            filter=Q(menu_items__deleted_at__isnull=True),
+            distinct=True,
+        )
+    ).prefetch_related(
         Prefetch(
-            "items",
-            queryset=MenuItem.objects.select_related("category").prefetch_related(
+            "menu_items",
+            queryset=MenuItem.objects.filter(deleted_at__isnull=True)
+            .select_related("category")
+            .prefetch_related(
                 Prefetch(
                     "modifier_groups",
                     queryset=MenuModifierGroup.objects.prefetch_related("options"),
@@ -69,12 +373,38 @@ class CategoryViewSet(TenantModelViewSet):
     )
     serializer_class = MenuCategorySerializer
     search_fields = ["name"]
+    ordering_fields = ["sort_order", "name", "created_at"]
+    ordering = ["sort_order", "name"]
+
+    def perform_destroy(self, instance):
+        instance.soft_delete()
 
 
 class MenuItemViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "menu"
-    queryset = MenuItem.objects.select_related("category").prefetch_related("modifier_groups__options")
+    queryset = with_stock_links(
+        MenuItem.objects.select_related("category").prefetch_related("categories", "modifier_groups__options")
+    )
     serializer_class = MenuItemSerializer
     filterset_fields = ["category", "is_available"]
     search_fields = ["name"]
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), "units": UnitBook()}
+
+    def perform_destroy(self, instance):
+        """Hide the dish. Past orders and reports still refer to it."""
+        combos = instance.in_combos.filter(combo__deleted_at__isnull=True).values_list("combo__name", flat=True)
+        if combos:
+            raise serializers.ValidationError({"detail": f"Remove it from these combos first: {', '.join(combos)}"})
+        instance.soft_delete()
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        cat = self.request.query_params.get("category_id") or self.request.query_params.get(
+            "categories"
+        )
+        if cat:
+            qs = qs.filter(Q(categories__id=cat) | Q(category_id=cat)).distinct()
+        return qs

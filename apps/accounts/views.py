@@ -1,6 +1,5 @@
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import default_token_generator
-from django.core.mail import send_mail
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -16,7 +15,6 @@ from apps.accounts.serializers import (
     ResetPasswordSerializer,
     UserSerializer,
     issue_tokens,
-    make_reset_token,
     user_from_uid,
 )
 from apps.billing.services import provision_restaurant
@@ -56,6 +54,7 @@ class RegisterView(APIView):
             owner_name=data.get("owner_name") or user.name,
             email=user.email,
             phone=user.phone,
+            modules=data.get("module_codes") or None,
         )
         log_action(request, "restaurant.created", restaurant, {"name": restaurant.name})
         return Response(issue_tokens(user), status=status.HTTP_201_CREATED)
@@ -209,16 +208,12 @@ class ForgotPasswordView(APIView):
         ser.is_valid(raise_exception=True)
         from django.contrib.auth import get_user_model
 
+        from apps.accounts.invite import send_set_password_email
+
         User = get_user_model()
         user = User.objects.filter(email__iexact=ser.validated_data["email"]).first()
         if user:
-            uid, token = make_reset_token(user)
-            send_mail(
-                "Reset your BiteMyBills password",
-                f"Use uid={uid} token={token} to reset your password.",
-                "noreply@bitemybills.tech",
-                [user.email],
-            )
+            send_set_password_email(user, invite=False)
         return Response({"ok": True})
 
 

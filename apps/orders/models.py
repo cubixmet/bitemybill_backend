@@ -1,5 +1,8 @@
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 from apps.common.models import RestaurantOwnedModel, TimeStampedModel
 
@@ -89,6 +92,18 @@ class Order(RestaurantOwnedModel):
     delivery_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     packaging_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Tax as billed: [{"rate", "taxable", "tax"}]. Kept, so a later rate change leaves old bills alone.
+    tax_lines = models.JSONField(default=list, blank=True)
+    tax_inclusive = models.BooleanField(default=False)
+    # Money received less money given back. Always the sum of the order's payments.
+    amount_paid = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Refunded while the order stands, for example for a spoiled dish. Lowers the sale.
+    returned_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    # The customer took it on account and pays later.
+    on_credit = models.BooleanField(default=False)
+    # Sent by the till with a new order, so a double tap or a retry makes one order.
+    request_id = models.UUIDField(null=True, blank=True)
     payment_mode = models.CharField(max_length=40, blank=True)
     placed_at = models.DateTimeField(auto_now_add=True)
     pickup_at = models.DateTimeField(null=True, blank=True)
@@ -100,17 +115,94 @@ class Order(RestaurantOwnedModel):
             models.Index(fields=["restaurant", "status"]),
             models.Index(fields=["restaurant", "placed_at"]),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "request_id"],
+                condition=models.Q(request_id__isnull=False),
+                name="order_request_once",
+            )
+        ]
+
+    @property
+    def amount_due(self):
+        """What the customer owes in all. Nothing once the order is cancelled."""
+        return Decimal("0") if self.status == self.Status.CANCELLED else self.total - self.returned_amount
+
+    @property
+    def balance(self):
+        return max(self.amount_due - self.amount_paid, Decimal("0"))
+
+    @property
+    def refund_due(self):
+        return max(self.amount_paid - self.amount_due, Decimal("0"))
+
+
+class OrderPayment(RestaurantOwnedModel):
+    """One amount received from a customer, or given back. A bill can have several."""
+
+    class Kind(models.TextChoices):
+        PAYMENT = "payment", "Payment"
+        REFUND = "refund", "Refund"
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payments")
+    kind = models.CharField(max_length=10, choices=Kind.choices, default=Kind.PAYMENT)
+    method = models.CharField(max_length=40)
+    account = models.ForeignKey("accounting.Account", null=True, on_delete=models.PROTECT, related_name="+")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)  # always positive
+    # A refund that lowers the sale, rather than one that pays back a cancelled order.
+    lowers_sale = models.BooleanField(default=False)
+    paid_on = models.DateField(default=timezone.localdate)
+    reference = models.CharField(max_length=80, blank=True)
+    note = models.CharField(max_length=255, blank=True)
+    # Set when one amount settled several bills. The books then show that one amount.
+    receipt = models.ForeignKey(
+        "customers.CustomerReceipt", null=True, blank=True, on_delete=models.PROTECT, related_name="payments"
+    )
+    # Set when the bill was paid from food the customer bought ahead. No money moves then.
+    subscription = models.ForeignKey(
+        "meal_plans.MealSubscription", null=True, blank=True, on_delete=models.PROTECT, related_name="uses"
+    )
+    meals = models.PositiveSmallIntegerField(default=0)
+    # Sent by the form with a number for each line, so a double click is recorded once.
+    request_id = models.UUIDField(null=True, blank=True)
+    line_no = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["created_at", "line_no"]
+        indexes = [models.Index(fields=["restaurant", "paid_on"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "request_id", "line_no"],
+                condition=models.Q(request_id__isnull=False),
+                name="order_payment_request_once",
+            ),
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="order_payment_positive"),
+        ]
 
 
 class OrderItem(TimeStampedModel):
+    class StockStatus(models.TextChoices):
+        PENDING = "pending", "Not taken yet"
+        DEDUCTED = "deducted", "Taken from stock"
+        NOT_TRACKED = "not_tracked", "Dish is not linked to stock"
+        RETURNED = "returned", "Put back"
+        WASTED = "wasted", "Wasted"
+
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
     menu_item = models.ForeignKey("menu.MenuItem", null=True, on_delete=models.SET_NULL)
     name = models.CharField(max_length=160)
     quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
     unit_price = models.DecimalField(max_digits=12, decimal_places=2)
+    tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    hsn_code = models.CharField(max_length=10, blank=True, default="")
     notes = models.CharField(max_length=255, blank=True)
     station = models.CharField(max_length=40, blank=True)
     kitchen_status = models.CharField(max_length=20, default="queued")
+    # What a combo contained when it was sold: [{"name", "quantity", "station"}]
+    components = models.JSONField(default=list, blank=True)
+    stock_status = models.CharField(max_length=16, choices=StockStatus.choices, default=StockStatus.PENDING)
+    # Food cost of the whole line when it was sold. Empty when it was not known.
+    food_cost = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
 
 
 class OrderItemModifier(TimeStampedModel):

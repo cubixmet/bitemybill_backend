@@ -1,3 +1,4 @@
+from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -5,10 +6,27 @@ from rest_framework.views import APIView
 
 from apps.common.audit import log_action
 from apps.common.permissions import HasRestaurantPermission
-from apps.common.realtime import publish
-from apps.common.viewsets import TenantModelViewSet
-from apps.orders.models import DiningTable, KitchenTicket, Order, OrderItem, OrderItemModifier, TableSession
-from apps.orders.services import create_order, send_kot
+from apps.common.viewsets import TenantModelViewSet, reject_other_restaurants
+from apps.accounting.models import Account
+from apps.meal_plans.models import MealSubscription
+from apps.orders.models import (
+    DiningTable,
+    KitchenTicket,
+    Order,
+    OrderItem,
+    OrderItemModifier,
+    OrderPayment,
+    TableSession,
+)
+from apps.orders.services import (
+    advance_ticket,
+    cancel_order,
+    change_status,
+    collect_payment,
+    create_order,
+    refund_order,
+    send_kot,
+)
 
 
 class TableSerializer(serializers.ModelSerializer):
@@ -44,7 +62,7 @@ class OrderItemInSerializer(serializers.Serializer):
     name = serializers.CharField()
     quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=1)
     unit_price = serializers.DecimalField(max_digits=12, decimal_places=2)
-    notes = serializers.CharField(required=False, allow_blank=True)
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
     station = serializers.CharField(required=False, allow_blank=True)
     modifiers = ModifierInSerializer(many=True, required=False)
 
@@ -57,12 +75,15 @@ class OrderWriteSerializer(serializers.Serializer):
     customer = serializers.UUIDField(required=False)
     customer_name = serializers.CharField(required=False, allow_blank=True)
     customer_phone = serializers.CharField(required=False, allow_blank=True)
-    notes = serializers.CharField(required=False, allow_blank=True)
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
     discount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     delivery_fee = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     packaging_fee = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     payment_mode = serializers.CharField(required=False, allow_blank=True)
     delivery_address = serializers.CharField(required=False, allow_blank=True)
+    request_id = serializers.UUIDField(required=False, allow_null=True)
+    # A loyalty reward. The server works out what it takes off.
+    reward = serializers.UUIDField(required=False, allow_null=True)
     items = OrderItemInSerializer(many=True)
 
 
@@ -71,14 +92,58 @@ class OrderItemOutSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderItem
-        fields = ("id", "name", "quantity", "unit_price", "notes", "station", "kitchen_status", "modifiers")
+        fields = ("id", "menu_item", "name", "quantity", "unit_price", "notes", "station", "kitchen_status", "components", "modifiers", "tax_rate", "hsn_code")
 
     def get_modifiers(self, obj):
         return [{"name": m.name, "price": m.price} for m in obj.modifiers.all()]
 
 
+class OrderPaymentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderPayment
+        fields = ("id", "kind", "method", "amount", "paid_on", "reference", "note", "created_at")
+
+
+class PaymentLineSerializer(serializers.Serializer):
+    method = serializers.CharField(required=False, allow_blank=True, max_length=40)
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+    reference = serializers.CharField(required=False, allow_blank=True, max_length=80)
+    account = serializers.PrimaryKeyRelatedField(queryset=Account.objects.all(), required=False, allow_null=True)
+    # Pays this part from food the customer bought ahead.
+    subscription = serializers.PrimaryKeyRelatedField(
+        queryset=MealSubscription.objects.all(), required=False, allow_null=True
+    )
+
+
+class CollectSerializer(serializers.Serializer):
+    """`payments` splits the bill. With only `payment_mode`, the whole balance is paid that way."""
+
+    payment_mode = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=40)
+    payments = PaymentLineSerializer(many=True, required=False)
+    # The rest goes on the customer's account, to be paid later.
+    on_credit = serializers.BooleanField(required=False, default=False)
+    customer = serializers.UUIDField(required=False, allow_null=True)
+    request_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class RefundSerializer(serializers.Serializer):
+    method = serializers.CharField(required=False, allow_blank=True, max_length=40)
+    refunds = PaymentLineSerializer(many=True, required=False)
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    request_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+def _read(serializer_class, request):
+    ser = serializer_class(data=request.data)
+    ser.is_valid(raise_exception=True)
+    return ser.validated_data
+
+
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemOutSerializer(many=True, read_only=True)
+    payments = OrderPaymentSerializer(many=True, read_only=True)
+    balance = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    refund_due = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     table_code = serializers.CharField(source="table.code", read_only=True, default="")
 
     class Meta:
@@ -96,14 +161,23 @@ class OrderSerializer(serializers.ModelSerializer):
             "customer",
             "customer_name",
             "customer_phone",
+            "delivery_address",
             "notes",
             "subtotal",
             "discount",
             "tax",
+            "tax_lines",
+            "tax_inclusive",
             "delivery_fee",
             "packaging_fee",
             "total",
             "payment_mode",
+            "amount_paid",
+            "returned_amount",
+            "balance",
+            "refund_due",
+            "on_credit",
+            "payments",
             "placed_at",
             "items",
         )
@@ -112,11 +186,27 @@ class OrderSerializer(serializers.ModelSerializer):
 class KitchenTicketSerializer(serializers.ModelSerializer):
     number = serializers.CharField(source="order.number", read_only=True)
     order_type = serializers.CharField(source="order.order_type", read_only=True)
+    table_code = serializers.CharField(source="order.table.code", read_only=True, default="")
+    customer_name = serializers.CharField(source="order.customer_name", read_only=True)
     lines = serializers.SerializerMethodField()
 
     class Meta:
         model = KitchenTicket
-        fields = ("id", "order", "number", "order_type", "stage", "priority", "sla_minutes", "note", "created_at", "lines")
+        fields = (
+            "id",
+            "order",
+            "number",
+            "order_type",
+            "table_code",
+            "customer_name",
+            "stage",
+            "priority",
+            "sla_minutes",
+            "note",
+            "created_at",
+            "updated_at",
+            "lines",
+        )
 
     def get_lines(self, obj):
         return [
@@ -139,6 +229,14 @@ class TableViewSet(TenantModelViewSet):
     serializer_class = TableSerializer
     search_fields = ["code", "zone"]
 
+    def perform_update(self, serializer):
+        super().perform_update(serializer)
+        # The guests have left, so the next ones start a visit of their own.
+        if serializer.validated_data.get("status") == DiningTable.Status.FREE:
+            TableSession.objects.filter(table=serializer.instance).exclude(status=TableSession.Status.CLOSED).update(
+                status=TableSession.Status.CLOSED, closed_at=timezone.now()
+            )
+
 
 class SessionViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
@@ -150,10 +248,13 @@ class SessionViewSet(TenantModelViewSet):
 class OrderViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "orders"
-    queryset = Order.objects.prefetch_related("items__modifiers").select_related("table")
+    permission_action = None
+    queryset = Order.objects.prefetch_related("items__modifiers", "payments").select_related("table")
     serializer_class = OrderSerializer
-    filterset_fields = ["order_type", "status", "payment_status", "channel"]
+    filterset_fields = ["order_type", "status", "payment_status", "channel", "customer"]
     search_fields = ["number", "customer_name", "customer_phone"]
+    # An order changes only through its actions, so totals and payments cannot be typed over.
+    http_method_names = ["get", "post", "head", "options"]
 
     def create(self, request, *args, **kwargs):
         ser = OrderWriteSerializer(data=request.data)
@@ -170,19 +271,33 @@ class OrderViewSet(TenantModelViewSet):
 
     @action(detail=True, methods=["post"])
     def collect_payment(self, request, pk=None):
-        order = self.get_object()
-        order.payment_status = Order.PaymentStatus.PAID
-        order.payment_mode = request.data.get("payment_mode") or order.payment_mode
-        if order.status not in (Order.Status.CANCELLED, Order.Status.COMPLETED):
-            if order.order_type == Order.Type.DINE_IN:
-                order.status = Order.Status.COMPLETED
-            elif order.status in (Order.Status.READY, Order.Status.PICKED_UP, Order.Status.SERVED):
-                order.status = Order.Status.COMPLETED
-        order.save()
-        from apps.orders.services import maybe_earn_loyalty
+        data = _read(CollectSerializer, request)
+        reject_other_restaurants(data, request.restaurant)
+        order = collect_payment(
+            self.get_object(),
+            data.get("payment_mode") or "",
+            request.user,
+            payments=data.get("payments"),
+            request_id=data.get("request_id"),
+            on_credit=data["on_credit"],
+            customer=data.get("customer"),
+        )
+        log_action(request, "order.payment", order, {"paid": str(order.amount_paid), "mode": order.payment_mode})
+        return Response(OrderSerializer(order).data)
 
-        maybe_earn_loyalty(order)
-        publish(f"order_{order.id}", "order.updated", {"status": order.status, "payment_status": order.payment_status})
+    @action(detail=True, methods=["post"], permission_scope="billing", permission_action="Refund")
+    def refund(self, request, pk=None):
+        data = _read(RefundSerializer, request)
+        before = (order := self.get_object()).amount_paid
+        order = refund_order(
+            order,
+            refunds=data.get("refunds"),
+            method=data.get("method") or "",
+            reason=data.get("reason") or "",
+            user=request.user,
+            request_id=data.get("request_id"),
+        )
+        log_action(request, "order.refunded", order, {"amount": str(before - order.amount_paid), "reason": data.get("reason") or ""})
         return Response(OrderSerializer(order).data)
 
     @action(detail=True, methods=["post"])
@@ -191,54 +306,33 @@ class OrderViewSet(TenantModelViewSet):
         status_value = request.data.get("status")
         if status_value not in dict(Order.Status.choices):
             return Response({"detail": "Invalid status"}, status=400)
-        order.status = status_value
-        order.save(update_fields=["status", "updated_at"])
-        if status_value == Order.Status.COMPLETED:
-            from apps.orders.services import maybe_earn_loyalty
-
-            maybe_earn_loyalty(order)
-            # Mark linked delivery job delivered when order completes
-            job = getattr(order, "delivery_job", None)
-            if job and job.status != "delivered":
-                from apps.delivery.models import DeliveryJob
-
-                job.status = DeliveryJob.Status.DELIVERED
-                job.save(update_fields=["status", "updated_at"])
-        publish(f"order_{order.id}", "order.updated", {"status": order.status})
-        publish(f"orders_{order.restaurant_id}", "order.updated", {"id": str(order.id), "status": order.status})
-        return Response(OrderSerializer(order).data)
+        if status_value == Order.Status.CANCELLED and order.status != Order.Status.CANCELLED:
+            return self.cancel(request, pk=pk)
+        return Response(OrderSerializer(change_status(order, status_value, request.user)).data)
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
-        order = self.get_object()
-        order.status = Order.Status.CANCELLED
-        order.save(update_fields=["status", "updated_at"])
+        order = cancel_order(self.get_object(), user=request.user)
         log_action(request, "order.cancelled", order)
-        publish(f"order_{order.id}", "order.updated", {"status": order.status})
         return Response(OrderSerializer(order).data)
 
 
 class KitchenViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "kitchen"
-    queryset = KitchenTicket.objects.select_related("order").prefetch_related("lines")
+    queryset = KitchenTicket.objects.select_related("order__table").prefetch_related("lines")
     serializer_class = KitchenTicketSerializer
     http_method_names = ["get", "patch", "head", "options"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action == "list":
+            qs = qs.exclude(order__status=Order.Status.CANCELLED)
+        return qs
 
     def partial_update(self, request, *args, **kwargs):
         ticket = self.get_object()
         stage = request.data.get("stage")
         if stage:
-            ticket.stage = stage
-            ticket.save(update_fields=["stage", "updated_at"])
-            if stage == "preparing":
-                ticket.order.status = Order.Status.PREPARING
-            elif stage == "ready":
-                ticket.order.status = Order.Status.READY
-            elif stage == "completed":
-                if ticket.order.order_type == Order.Type.DINE_IN:
-                    ticket.order.status = Order.Status.SERVED
-            ticket.order.save(update_fields=["status", "updated_at"])
-            publish(f"kitchen_{ticket.restaurant_id}", "kitchen.updated", {"id": str(ticket.id), "stage": stage})
-            publish(f"order_{ticket.order_id}", "order.updated", {"status": ticket.order.status})
+            advance_ticket(ticket, stage)
         return Response(KitchenTicketSerializer(ticket).data)

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.accounting.defaults import ensure_chart_of_accounts
@@ -142,6 +142,28 @@ def post_journal(entry: JournalEntry, user=None) -> JournalEntry:
     return entry
 
 
+@transaction.atomic
+def reverse_journal(entry: JournalEntry, *, user=None, entry_date: date | None = None) -> JournalEntry:
+    """Cancel a posted entry with an opposite one, so the history stays complete."""
+    JournalEntry.objects.select_for_update(no_key=True).get(pk=entry.pk)
+    entry.refresh_from_db(fields=["status"])
+    if entry.status != JournalEntry.Status.POSTED:
+        raise ValueError("Only a posted journal can be reversed")
+    if entry.source_type:
+        raise ValueError("This entry came from another screen. Change or cancel it there, and the books will follow")
+    return create_journal(
+        restaurant=entry.restaurant,
+        entry_date=entry_date or timezone.localdate(),
+        lines=[
+            {"account_id": line.account_id, "debit": line.credit, "credit": line.debit, "narration": line.narration}
+            for line in entry.lines.all()
+        ],
+        memo=f"Reversal of {entry.number}",
+        reference=f"reversal:{entry.id}",
+        user=user,
+    )
+
+
 def account_balance(account: Account, *, as_of: date | None = None, posted_only: bool = True) -> Decimal:
     qs = JournalLine.objects.filter(account=account)
     if posted_only:
@@ -161,7 +183,8 @@ def trial_balance(restaurant, *, as_of: date | None = None, _ensured: bool = Fal
     if not _ensured:
         ensure_chart_of_accounts(restaurant)
     as_of = as_of or timezone.localdate()
-    accounts = list(Account.objects.filter(restaurant=restaurant, is_active=True).order_by("code"))
+    # Inactive accounts stay in: hiding one that holds a balance would unbalance the books.
+    accounts = list(Account.objects.filter(restaurant=restaurant).order_by("code"))
     totals_by = _line_totals_by_account(restaurant, as_of=as_of, account_ids=[a.id for a in accounts])
     rows = []
     total_debit = Decimal("0")
@@ -204,7 +227,7 @@ def profit_and_loss(restaurant, *, date_from: date, date_to: date, _ensured: boo
         ensure_chart_of_accounts(restaurant)
     accounts = list(
         Account.objects.filter(
-            restaurant=restaurant, is_active=True, account_type__in=[Account.Type.INCOME, Account.Type.EXPENSE]
+            restaurant=restaurant, account_type__in=[Account.Type.INCOME, Account.Type.EXPENSE]
         ).order_by("code")
     )
     totals_by = _line_totals_by_account(
@@ -237,6 +260,27 @@ def profit_and_loss(restaurant, *, date_from: date, date_to: date, _ensured: boo
         "total_income": income_total,
         "total_expenses": expense_total,
         "net_profit": income_total - expense_total,
+        **_profit_steps(income_rows, expense_rows),
+    }
+
+
+def _profit_steps(income_rows, expense_rows) -> dict:
+    """Gross profit, then operating profit. Cash differences and tax are still operating costs."""
+
+    def total(rows, *prefixes):
+        return sum((row["amount"] for row in rows if row["code"].startswith(prefixes)), Decimal("0"))
+
+    other_income = total(income_rows, "44")
+    sales = sum((row["amount"] for row in income_rows), Decimal("0")) - other_income
+    cost_of_sales = total(expense_rows, "5")
+    operating = sum((row["amount"] for row in expense_rows), Decimal("0")) - cost_of_sales
+    return {
+        "sales": sales,
+        "cost_of_sales": cost_of_sales,
+        "gross_profit": sales - cost_of_sales,
+        "operating_expenses": operating,
+        "operating_profit": sales - cost_of_sales - operating,
+        "other_income": other_income,
     }
 
 
@@ -246,7 +290,6 @@ def balance_sheet(restaurant, *, as_of: date | None = None) -> dict:
     accounts = list(
         Account.objects.filter(
             restaurant=restaurant,
-            is_active=True,
             account_type__in=[Account.Type.ASSET, Account.Type.LIABILITY, Account.Type.EQUITY],
         ).order_by("code")
     )
@@ -273,6 +316,19 @@ def balance_sheet(restaurant, *, as_of: date | None = None) -> dict:
         _ensured=True,
     )
     net = _d(pnl["net_profit"])
+    # Profit from earlier years belongs to the owners too. Without it the sheet stops
+    # balancing on the first day of every new year.
+    earlier = _line_totals_by_account(
+        restaurant,
+        date_to=date(as_of.year - 1, 12, 31),
+        account_ids=Account.objects.filter(
+            restaurant=restaurant, account_type__in=[Account.Type.INCOME, Account.Type.EXPENSE]
+        ).values("id"),
+    )
+    retained = sum((row["c"] - row["d"] for row in earlier.values()), Decimal("0"))
+    if retained != 0:
+        sections["equity"].append({"code": "3200", "name": "Retained earnings (earlier years)", "amount": retained})
+        totals["equity"] += retained
     if net != 0:
         sections["equity"].append({"code": "3200", "name": "Current Year P&L", "amount": net})
         totals["equity"] += net
@@ -298,8 +354,9 @@ def ledger_for_account(restaurant, account: Account, *, date_from: date | None =
         qs = qs.filter(entry__date__gte=date_from)
     if date_to:
         qs = qs.filter(entry__date__lte=date_to)
-    qs = qs.order_by("entry__date", "created_at")
-    running = Decimal("0")
+    qs = qs.order_by("entry__date", "entry__created_at", "created_at")
+    opening = account_balance(account, as_of=date_from - timedelta(days=1)) if date_from else Decimal("0")
+    running = opening
     rows = []
     for line in qs:
         if account.account_type in (Account.Type.ASSET, Account.Type.EXPENSE):
@@ -323,39 +380,67 @@ def ledger_for_account(restaurant, account: Account, *, date_from: date | None =
         "account": {"id": str(account.id), "code": account.code, "name": account.name, "type": account.account_type},
         "from": str(date_from) if date_from else None,
         "to": str(date_to) if date_to else None,
+        "opening_balance": opening,
+        "total_debit": sum((row["debit"] for row in rows), Decimal("0")),
+        "total_credit": sum((row["credit"] for row in rows), Decimal("0")),
         "rows": rows,
         "closing_balance": running,
     }
 
 
-def gst_summary(restaurant, *, date_from: date, date_to: date) -> dict:
-    """
-    GST summary from posted sales journals + taxable sales estimate from orders.
-    Splits CGST/SGST equally for intra-state (Kerala default).
-    """
+def _outward_supplies(restaurant, *, date_from: date, date_to: date) -> dict:
+    """Sales by tax rate, as billed. Never recalculated from today's rate."""
+    from apps.accounting.books import returned_tax
     from apps.orders.models import Order
 
+    orders = (
+        Order.objects.filter(restaurant=restaurant, placed_at__date__gte=date_from, placed_at__date__lte=date_to)
+        .exclude(status=Order.Status.CANCELLED)
+        .only("tax", "total", "tax_lines", "delivery_fee", "packaging_fee", "returned_amount")
+    )
+    rates: dict[Decimal | None, dict] = {}
+    returned = {"taxable": Decimal("0"), "tax": Decimal("0")}
+    fees, count = Decimal("0"), 0
+    for order in orders.iterator():
+        count += 1
+        charges = order.delivery_fee + order.packaging_fee
+        fees += charges
+        # Bills from before tax was kept by rate have one line, at an unknown rate.
+        lines = order.tax_lines or [{"rate": None, "taxable": order.total - order.tax - charges, "tax": order.tax}]
+        for line in lines:
+            rate = None if line["rate"] is None else _d(line["rate"])
+            row = rates.setdefault(rate, {"rate": rate, "taxable": Decimal("0"), "tax": Decimal("0")})
+            row["taxable"] += _d(line["taxable"])
+            row["tax"] += _d(line["tax"])
+        if order.returned_amount:
+            tax = returned_tax(order, order.returned_amount)
+            returned["tax"] += tax
+            returned["taxable"] += order.returned_amount - tax
+    rows = sorted(rates.values(), key=lambda row: (row["rate"] is None, row["rate"] or 0))
+    return {
+        "rows": rows,
+        "returned": returned,
+        "fees": fees,
+        "count": count,
+        "net": sum((row["taxable"] for row in rows), Decimal("0")) - returned["taxable"],
+        "tax": sum((row["tax"] for row in rows), Decimal("0")) - returned["tax"],
+    }
+
+
+def gst_summary(restaurant, *, date_from: date, date_to: date) -> dict:
+    """
+    Output tax from the bills, input tax from the Input GST Credit account.
+    Splits CGST/SGST equally for intra-state (Kerala default).
+    """
     settings_obj = getattr(restaurant, "settings", None)
-    rate = _d(getattr(settings_obj, "tax_rate", None) or 5)
+    enabled = bool(getattr(settings_obj, "tax_enabled", False))
+    rate = _d(settings_obj.tax_rate) if enabled else Decimal("0")
     inclusive = bool(getattr(settings_obj, "tax_inclusive", False))
 
-    orders = Order.objects.filter(
-        restaurant=restaurant,
-        placed_at__date__gte=date_from,
-        placed_at__date__lte=date_to,
-    ).exclude(status="cancelled")
-    order_agg = orders.aggregate(s=Sum("total"), n=Count("id"))
-    taxable_sales = _d(order_agg["s"])
-    invoice_count = int(order_agg["n"] or 0)
-
-    if inclusive and rate > 0:
-        # extract tax from inclusive total
-        base = (taxable_sales * 100 / (100 + rate)).quantize(Decimal("0.01"))
-        output_tax = taxable_sales - base
-        taxable_value = base
-    else:
-        taxable_value = taxable_sales
-        output_tax = (taxable_sales * rate / Decimal("100")).quantize(Decimal("0.01"))
+    sales = _outward_supplies(restaurant, date_from=date_from, date_to=date_to)
+    taxable_value = sales["net"]
+    output_tax = sales["tax"]
+    invoice_count = sales["count"]
 
     half = (output_tax / 2).quantize(Decimal("0.01"))
     # Input GST from Input GST Credit account movements in period
@@ -377,111 +462,41 @@ def gst_summary(restaurant, *, date_from: date, date_to: date) -> dict:
     return {
         "from": str(date_from),
         "to": str(date_to),
+        "enabled": enabled,
+        "gstin": getattr(settings_obj, "gstin", ""),
         "gst_rate": rate,
         "tax_inclusive": inclusive,
         "outward": {
             "taxable_value": taxable_value,
             "cgst": half,
-            "sgst": half,
+            "sgst": output_tax - half,
             "igst": Decimal("0"),
             "total_tax": output_tax,
             "invoice_count": invoice_count,
+            "by_rate": sales["rows"],
+            "returned": sales["returned"],
+            "untaxed_charges": sales["fees"],
         },
         "inward": {
             "input_tax_credit": input_tax,
             "cgst": (input_tax / 2).quantize(Decimal("0.01")),
-            "sgst": (input_tax / 2).quantize(Decimal("0.01")),
+            "sgst": input_tax - (input_tax / 2).quantize(Decimal("0.01")),
         },
         "net_payable": net_payable,
         "gstr_notes": [
             "GSTR-1: report outward taxable supplies (Food/Beverage/Delivery sales).",
             "GSTR-3B: pay net GST (output − input credit) for the period.",
-            "Intra-state Kerala assumed — tax split equally as CGST + SGST.",
+            "Food is supplied at the restaurant, so tax is split equally as CGST + SGST.",
         ],
     }
 
 
-@transaction.atomic
-def sync_operational_books(restaurant, *, day: date | None = None) -> dict:
-    """
-    Post daily sales & expenses into the ledger (idempotent by reference).
-    Senior books stay reconciled with POS / expense modules.
-    """
-    from apps.expenses.models import Expense
-    from apps.orders.models import Order
+def sync_operational_books(restaurant, *, day: date | None = None, date_from=None, date_to=None, user=None) -> dict:
+    """Post anything the books are missing. Safe to repeat."""
+    from apps.accounting.books import check_books
 
-    ensure_chart_of_accounts(restaurant)
-    day = day or timezone.localdate()
-    created = []
-
-    sales = Order.objects.filter(restaurant=restaurant, placed_at__date=day).exclude(status="cancelled")
-    sales_total = _d(sales.aggregate(s=Sum("total"))["s"])
-    if sales_total > 0:
-        settings_obj = getattr(restaurant, "settings", None)
-        rate = _d(getattr(settings_obj, "tax_rate", None) or 5)
-        inclusive = bool(getattr(settings_obj, "tax_inclusive", False))
-        if inclusive and rate > 0:
-            base = (sales_total * 100 / (100 + rate)).quantize(Decimal("0.01"))
-            tax = sales_total - base
-            cash = sales_total
-        else:
-            base = sales_total
-            tax = (sales_total * rate / Decimal("100")).quantize(Decimal("0.01"))
-            cash = base + tax
-        half = (tax / 2).quantize(Decimal("0.01"))
-        cgst, sgst = half, (tax - half)
-        lines = [
-            {"account_code": "1010", "debit": cash, "credit": 0, "narration": "Daily sales collection"},
-            {"account_code": "4100", "debit": 0, "credit": base, "narration": "Food sales"},
-        ]
-        # Skip 0.00 halves (odd paise) — create_journal also ignores blank lines
-        if cgst > 0:
-            lines.append({"account_code": "2210", "debit": 0, "credit": cgst, "narration": "CGST"})
-        if sgst > 0:
-            lines.append({"account_code": "2220", "debit": 0, "credit": sgst, "narration": "SGST"})
-        entry = create_journal(
-            restaurant=restaurant,
-            entry_date=day,
-            lines=lines,
-            memo=f"POS sales {day}",
-            reference=f"sales:{restaurant.id}:{day}",
-            post=True,
-        )
-        created.append(entry.number)
-
-    for exp in Expense.objects.filter(restaurant=restaurant, date=day):
-        code = "6900"
-        path = (exp.category.full_path if exp.category_id else "").lower()
-        name = (exp.category.name if exp.category_id else "").lower()
-        blob = f"{path} {name}"
-        if "rent" in blob:
-            code = "6100"
-        elif any(x in blob for x in ("electric", "water", "gas", "internet", "utilit")):
-            code = "6200"
-        elif any(x in blob for x in ("salary", "wage", "payroll", "people")):
-            code = "6300"
-        elif "market" in blob or "ads" in blob:
-            code = "6400"
-        elif "maint" in blob or "repair" in blob or "clean" in blob:
-            code = "6500"
-        elif "tax" in blob or "gst" in blob:
-            code = "6600"
-        elif "event" in blob or "cater" in blob:
-            code = "6700"
-        entry = create_journal(
-            restaurant=restaurant,
-            entry_date=day,
-            lines=[
-                {"account_code": code, "debit": exp.amount, "credit": 0, "narration": exp.payee},
-                {"account_code": "1010", "debit": 0, "credit": exp.amount, "narration": f"Paid {exp.payee}"},
-            ],
-            memo=exp.note or exp.payee,
-            reference=f"expense:{exp.id}",
-            post=True,
-        )
-        created.append(entry.number)
-
-    return {"date": str(day), "journals": created, "count": len(created)}
+    end = date_to or day or timezone.localdate()
+    return {"date": str(end), **check_books(restaurant, date_from=date_from or day or end, date_to=end, user=user)}
 
 
 def parse_day(value: str | None) -> date:

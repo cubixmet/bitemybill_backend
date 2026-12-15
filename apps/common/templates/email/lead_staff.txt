@@ -1,0 +1,18 @@
+{{ kind_label }} from the BiteMyBills website
+
+Restaurant: {{ restaurant_name }}
+Owner: {{ owner_name }}
+Email: {{ email }}
+Phone: {{ phone }}
+City: {{ city }}
+Type: {{ restaurant_type|default:"—" }}
+Estimated monthly: ₹{{ monthly_total }}
+
+Modules:
+{% for m in modules %}- {{ m.name }} ({{ m.code }}): ₹{{ m.price }}/mo
+{% empty %}- (none selected)
+{% endfor %}
+Message:
+{{ message|default:"—" }}
+
+{% if admin_url %}Admin: {{ admin_url }}{% endif %}

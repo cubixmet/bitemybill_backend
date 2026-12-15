@@ -3,6 +3,7 @@ import secrets
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 from apps.common.models import TimeStampedModel
 from apps.restaurants.constants import PERMISSION_ACTIONS, PERMISSION_SCOPES
@@ -34,7 +35,7 @@ class Restaurant(TimeStampedModel):
     currency = models.CharField(max_length=8, default="INR")
     timezone = models.CharField(max_length=64, default="Asia/Kolkata")
     order_prefix = models.CharField(max_length=8, default="MK")
-    theme = models.CharField(max_length=40, default="classic-blue")
+    theme = models.CharField(max_length=40, default="fresh-green")
     description = models.TextField(blank=True)
     # Custom branded site (manually designed) — requires `custom_storefront` module.
     custom_domain = models.CharField(max_length=255, blank=True, db_index=True)
@@ -73,7 +74,13 @@ class Restaurant(TimeStampedModel):
 
 class RestaurantSettings(TimeStampedModel):
     restaurant = models.OneToOneField(Restaurant, on_delete=models.CASCADE, related_name="settings")
+    tax_enabled = models.BooleanField(default=True)
     tax_name = models.CharField(max_length=20, default="GST")
+    gstin = models.CharField(max_length=15, blank=True, default="")
+    # Restaurants on the 5% rate may not claim the GST they pay, so this starts off.
+    claim_input_tax = models.BooleanField(default=False)
+    # Empty until the owner starts the books. New shops start on their first day.
+    books_started_at = models.DateTimeField(null=True, blank=True, default=timezone.now)
     tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=5)
     tax_inclusive = models.BooleanField(default=False)
     order_types = models.JSONField(default=list)
@@ -85,6 +92,14 @@ class RestaurantSettings(TimeStampedModel):
     min_order = models.DecimalField(max_digits=10, decimal_places=2, default=300)
     delivery_radius_km = models.DecimalField(max_digits=6, decimal_places=2, default=6)
     invoice_footer = models.TextField(blank=True)
+    # Off: a sale goes through, stock shows the shortage and staff are told.
+    block_sale_when_short = models.BooleanField(default=False)
+    # Food cost limits. A dish or its category may have a target of its own.
+    target_food_cost_pct = models.DecimalField(max_digits=5, decimal_places=2, default=35)
+    min_margin_pct = models.DecimalField(max_digits=5, decimal_places=2, default=50)
+    cost_rise_alert_pct = models.DecimalField(max_digits=5, decimal_places=2, default=10)
+    # A weekly alert when this much of the food leaving stock was wasted. 0 turns it off.
+    waste_alert_pct = models.DecimalField(max_digits=5, decimal_places=2, default=5)
     # Location-based login / on-site check-in
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
@@ -101,7 +116,7 @@ class RestaurantSettings(TimeStampedModel):
 
 class RestaurantTheme(TimeStampedModel):
     restaurant = models.OneToOneField(Restaurant, on_delete=models.CASCADE, related_name="theme_record")
-    theme_id = models.CharField(max_length=40, default="classic-blue")
+    theme_id = models.CharField(max_length=40, default="fresh-green")
     logo_name = models.CharField(max_length=160, blank=True)
     cover_name = models.CharField(max_length=160, blank=True)
 

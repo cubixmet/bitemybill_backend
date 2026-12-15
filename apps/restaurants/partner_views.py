@@ -4,9 +4,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.menu.models import MenuCategory, MenuItem
-from apps.menu.views import MenuCategorySerializer, MenuItemSerializer
+from apps.menu.views import MenuCategorySerializer, PublicMenuItemSerializer
 from apps.orders.models import Order
 from apps.orders.services import create_order
+from apps.orders.tax import public_tax_settings
 from apps.orders.views import OrderSerializer
 from apps.restaurants.partner_auth import HasStorefrontScope, IsStorefrontAPIToken, StorefrontAPITokenAuthentication
 
@@ -34,7 +35,7 @@ class PartnerRestaurantView(PartnerAPIMixin, APIView):
                 "pwa_url": r.pwa_url,
                 "custom_domain": r.custom_domain,
                 "settings": {
-                    "tax_rate": settings_obj.tax_rate if settings_obj else 5,
+                    **public_tax_settings(r),
                     "delivery_fee": settings_obj.delivery_fee if settings_obj else 40,
                     "packaging_fee": settings_obj.packaging_fee if settings_obj else 15,
                     "min_order": settings_obj.min_order if settings_obj else 300,
@@ -51,11 +52,17 @@ class PartnerMenuView(PartnerAPIMixin, APIView):
     def get(self, request):
         r = request.restaurant
         cats = MenuCategory.objects.filter(restaurant=r, deleted_at__isnull=True, is_active=True)
-        items = MenuItem.objects.filter(restaurant=r, deleted_at__isnull=True).select_related("category")
+        items = (
+            MenuItem.objects.filter(restaurant=r, deleted_at__isnull=True)
+            .select_related("category")
+            .prefetch_related("categories", "modifier_groups__options", "components__item")
+        )
         return Response(
             {
-                "categories": MenuCategorySerializer(cats, many=True).data,
-                "items": MenuItemSerializer(items, many=True).data,
+                "categories": MenuCategorySerializer(
+                    cats, many=True, context={"include_items": False}
+                ).data,
+                "items": PublicMenuItemSerializer(items, many=True, context={"restaurant": r}).data,
             }
         )
 
@@ -66,6 +73,7 @@ class PartnerOrdersView(PartnerAPIMixin, APIView):
     def post(self, request):
         r = request.restaurant
         data = dict(request.data)
+        data.pop("request_id", None)
         data.setdefault("channel", Order.Channel.PWA)
         data.setdefault("order_type", Order.Type.DELIVERY)
         order = create_order(restaurant=r, user=None, data=data)
@@ -76,41 +84,6 @@ class PartnerLoyaltyView(PartnerAPIMixin, APIView):
     partner_scope = "loyalty"
 
     def get(self, request):
-        from apps.loyalty.models import LoyaltyEarnRule, LoyaltyProgram, Reward
+        from apps.loyalty.services import catalogue
 
-        r = request.restaurant
-        program = LoyaltyProgram.objects.filter(restaurant=r, is_active=True).first()
-        rewards = Reward.objects.filter(restaurant=r, is_active=True).order_by("points_cost")
-        rules = []
-        if program:
-            rules = list(
-                LoyaltyEarnRule.objects.filter(program=program, is_active=True).values(
-                    "id", "kind", "label", "points", "multiplier"
-                )
-            )
-        return Response(
-            {
-                "program": (
-                    {
-                        "id": str(program.id),
-                        "name": program.name,
-                        "points_per_amount": program.points_per_amount,
-                        "amount_step": program.amount_step,
-                    }
-                    if program
-                    else None
-                ),
-                "rules": rules,
-                "rewards": [
-                    {
-                        "id": str(rw.id),
-                        "title": rw.title,
-                        "kind": rw.kind,
-                        "points_cost": rw.points_cost,
-                        "min_order": rw.min_order,
-                        "discount_amount": rw.discount_amount,
-                    }
-                    for rw in rewards
-                ],
-            }
-        )
+        return Response(catalogue(request.restaurant))

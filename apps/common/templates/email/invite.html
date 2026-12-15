@@ -1,0 +1,25 @@
+{% extends "email/base.html" %}
+{% block title %}Your workspace is ready{% endblock %}
+{% block content %}
+  <p style="margin:0 0 14px;">Hi {{ name }},</p>
+  <p style="margin:0 0 14px;">
+    Thanks for requesting <strong>{{ brand_name }}</strong> for
+    <strong>{{ restaurant_name }}</strong> — your workspace is ready now.
+  </p>
+  <p style="margin:0 0 14px;">
+    Use the secure magic link below to choose a password and open the app for your
+    first month. The link works once and expires soon — use Forgot password on sign-in
+    if you need a fresh link.
+  </p>
+  {% if monthly_credit %}
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0;background:#f3faf7;border:1px solid #d7ebe2;border-radius:12px;">
+    <tr>
+      <td style="padding:14px 16px;">
+        <p style="margin:0;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#0d7a56;font-weight:700;">Welcome credit</p>
+        <p style="margin:6px 0 0;font-size:18px;font-weight:800;color:#10241c;">₹{{ monthly_credit }}</p>
+        <p style="margin:4px 0 0;font-size:13px;color:#55665f;">One month of your enabled modules, already on your wallet.</p>
+      </td>
+    </tr>
+  </table>
+  {% endif %}
+{% endblock %}

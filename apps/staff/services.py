@@ -8,6 +8,9 @@ from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounting import books
+from apps.accounting.forms import already_saved
+from apps.staff.advances import advances_owed, lock_staff
 from apps.staff.models import (
     Attendance,
     DailyWageSettlement,
@@ -55,11 +58,20 @@ def _attendance_credit(mark: str) -> Decimal:
     return Decimal("0")
 
 
+def _hours_worked(att) -> Decimal | None:
+    if not att.check_in_at or not att.check_out_at or att.check_out_at <= att.check_in_at:
+        return None
+    seconds = Decimal((att.check_out_at - att.check_in_at).total_seconds())
+    return (seconds / 3600).quantize(Decimal("0.01"))
+
+
 @transaction.atomic
 def generate_daily_wages(*, restaurant, day: date | None = None, staff_ids: list | None = None) -> list[DailyWageSettlement]:
     """Auto-create daily wage settlements from attendance for daily-wage staff."""
     day = day or timezone.localdate()
-    qs = StaffProfile.objects.filter(restaurant=restaurant, is_active=True, wage_type="daily", deleted_at__isnull=True)
+    qs = StaffProfile.objects.filter(
+        restaurant=restaurant, is_active=True, wage_type__in=("daily", "hourly"), deleted_at__isnull=True
+    )
     if staff_ids:
         qs = qs.filter(id__in=staff_ids)
     created: list[DailyWageSettlement] = []
@@ -68,21 +80,30 @@ def generate_daily_wages(*, restaurant, day: date | None = None, staff_ids: list
         if not att:
             continue
         credit = _attendance_credit(att.mark)
-        if credit <= 0:
+        hours = None
+        if staff.wage_type == "hourly":
+            hours = _hours_worked(att)
+            if not hours:
+                # Still at work, or never checked in. Paid once they check out.
+                continue
+            amount = (staff.wage_amount * hours).quantize(Decimal("0.01"))
+        elif credit <= 0:
             continue
-        amount = (staff.wage_amount * credit).quantize(Decimal("0.01"))
+        else:
+            amount = (staff.wage_amount * credit).quantize(Decimal("0.01"))
         obj, was_created = DailyWageSettlement.objects.get_or_create(
             restaurant=restaurant,
             staff=staff,
             date=day,
-            defaults={"amount": amount, "approved": False, "source": "auto", "days": credit},
+            defaults={"amount": amount, "approved": False, "source": "auto", "days": credit, "hours": hours},
         )
         if was_created:
             created.append(obj)
         elif obj.source == "auto" and not obj.approved:
             obj.amount = amount
             obj.days = credit
-            obj.save(update_fields=["amount", "days"])
+            obj.hours = hours
+            obj.save(update_fields=["amount", "days", "hours"])
             created.append(obj)
     return created
 
@@ -95,7 +116,13 @@ def create_manual_wage(
     day: date,
     amount: Decimal,
     days: Decimal | None = None,
+    hours: Decimal | None = None,
 ) -> DailyWageSettlement:
+    paid = DailyWageSettlement.objects.select_for_update().filter(
+        restaurant=restaurant, staff=staff, date=day, amount_paid__gt=0
+    )
+    if paid.exists():
+        raise ValueError(f"{staff.name} already has a payment for {day}, so this wage cannot be replaced")
     obj, _ = DailyWageSettlement.objects.update_or_create(
         restaurant=restaurant,
         staff=staff,
@@ -105,8 +132,11 @@ def create_manual_wage(
             "approved": False,
             "source": "manual",
             "days": days if days is not None else Decimal("1"),
+            "hours": hours,
         },
     )
+    # A replaced wage needs approving again.
+    books.post("dailywage", obj)
     return obj
 
 
@@ -117,6 +147,7 @@ def generate_monthly_payroll(
     period: str | None = None,
     mode: str = "auto",
     slips: list[dict] | None = None,
+    deduct_advances: bool = False,
 ) -> PayrollRun:
     """
     mode=auto  → build payslips for monthly-salary staff from wage_amount + attendance.
@@ -139,6 +170,7 @@ def generate_monthly_payroll(
     run.slips.all().delete()
 
     total = Decimal("0")
+    owed = advances_owed(restaurant)
     if mode == "manual":
         for row in slips or []:
             staff = StaffProfile.objects.get(pk=row["staff"], restaurant=restaurant)
@@ -149,6 +181,7 @@ def generate_monthly_payroll(
             advance = Decimal(str(row.get("advance") or 0))
             gross = Decimal(str(row.get("gross") or row.get("basic") or staff.wage_amount))
             net = gross + allowance + overtime + bonus - deduction - advance
+            check_slip(staff, net, advance, owed.get(staff.pk, Decimal("0")))
             Payslip.objects.create(
                 run=run,
                 staff=staff,
@@ -159,6 +192,7 @@ def generate_monthly_payroll(
                 overtime=overtime,
                 bonus=bonus,
                 advance=advance,
+                advance_tracked=True,
                 wage_basis=staff.wage_type,
                 days_worked=Decimal(str(row.get("days_worked") or 0)),
                 source="manual",
@@ -187,17 +221,19 @@ def generate_monthly_payroll(
                 days = Decimal("0")
             ratio = min(days / expected, Decimal("1"))
             gross = (staff.wage_amount * ratio).quantize(Decimal("0.01"))
-            net = gross
+            advance = min(gross, max(owed.get(staff.pk, Decimal("0")), Decimal("0"))) if deduct_advances else Decimal("0")
+            net = gross - advance
             Payslip.objects.create(
                 run=run,
                 staff=staff,
                 gross=gross,
-                deductions=Decimal("0"),
+                deductions=advance,
                 net=net,
                 allowance=Decimal("0"),
                 overtime=Decimal("0"),
                 bonus=Decimal("0"),
-                advance=Decimal("0"),
+                advance=advance,
+                advance_tracked=True,
                 wage_basis="monthly",
                 days_worked=days,
                 source="auto",
@@ -206,7 +242,18 @@ def generate_monthly_payroll(
 
     run.total = total
     run.save(update_fields=["total", "status", "source", "updated_at"])
+    books.post("payrollrun", run)
     return run
+
+
+def check_slip(staff, net, advance, owed):
+    """An advance can be taken from pay only if it was really given."""
+    if advance < 0 or net < 0:
+        raise ValueError(f"The deductions are more than {staff.name}'s pay")
+    if advance > owed:
+        raise ValueError(
+            f"{staff.name} has ₹{max(owed, Decimal(0))} in advances on record. Add the advance in Payroll first"
+        )
 
 
 def parse_period(value: str | None) -> str:
@@ -247,6 +294,17 @@ def refresh_payroll_run_payment(run: PayrollRun) -> PayrollRun:
     return run
 
 
+def _payment_source(restaurant, staff, method, amount, from_advance) -> dict:
+    """Where the money comes from: an account, or an advance the person already holds."""
+    if not from_advance:
+        return {"method": method or "Cash", "account": books.payment_account(restaurant, method)}
+    lock_staff(staff)
+    owed = advances_owed(restaurant).get(staff.pk, Decimal("0"))
+    if amount > owed:
+        raise ValueError(f"{staff.name} has only ₹{max(owed, Decimal(0))} in advances left")
+    return {"method": "Advance", "account": None, "from_advance": True}
+
+
 @transaction.atomic
 def settle_payslip(
     *,
@@ -256,7 +314,14 @@ def settle_payslip(
     method: str = "Cash",
     note: str = "",
     user=None,
+    from_advance: bool = False,
+    request_id=None,
 ) -> Payslip:
+    Payslip.objects.select_for_update(no_key=True).get(pk=slip.pk)
+    if already_saved(PayrollPayment, restaurant, request_id, payslip_id=slip.pk):
+        slip.refresh_from_db()
+        return slip
+    slip.refresh_from_db(fields=["amount_paid", "payment_status", "net"])
     if slip.run.status == PayrollRun.Status.DRAFT:
         raise ValueError("Approve payroll before recording payments")
     if amount <= 0:
@@ -270,15 +335,17 @@ def settle_payslip(
     if slip.payment_status == PaymentStatus.PAID:
         slip.amount_paid = slip.net
     slip.save(update_fields=["amount_paid", "payment_status", "updated_at"])
-    PayrollPayment.objects.create(
+    payment = PayrollPayment.objects.create(
         restaurant=restaurant,
         payslip=slip,
         amount=pay,
-        method=method or "Cash",
+        **_payment_source(restaurant, slip.staff, method, pay, from_advance),
         note=note or "",
         created_by=user,
+        request_id=request_id,
     )
     refresh_payroll_run_payment(slip.run)
+    books.post("payrollpayment", payment, user)
     return slip
 
 
@@ -291,7 +358,14 @@ def settle_daily_wage(
     method: str = "Cash",
     note: str = "",
     user=None,
+    from_advance: bool = False,
+    request_id=None,
 ) -> DailyWageSettlement:
+    DailyWageSettlement.objects.select_for_update(no_key=True).get(pk=wage.pk)
+    if already_saved(PayrollPayment, restaurant, request_id, daily_wage_id=wage.pk):
+        wage.refresh_from_db()
+        return wage
+    wage.refresh_from_db(fields=["amount", "amount_paid", "payment_status", "approved"])
     if not wage.approved:
         raise ValueError("Approve the wage settlement before paying")
     if amount <= 0:
@@ -305,12 +379,27 @@ def settle_daily_wage(
     if wage.payment_status == PaymentStatus.PAID:
         wage.amount_paid = wage.amount
     wage.save(update_fields=["amount_paid", "payment_status", "updated_at"])
-    PayrollPayment.objects.create(
+    payment = PayrollPayment.objects.create(
         restaurant=restaurant,
         daily_wage=wage,
         amount=pay,
-        method=method or "Cash",
+        **_payment_source(restaurant, wage.staff, method, pay, from_advance),
         note=note or "",
         created_by=user,
+        request_id=request_id,
     )
+    books.post("payrollpayment", payment, user)
     return wage
+
+
+@transaction.atomic
+def approve_wages(wages, user=None) -> int:
+    """From here on the shop owes this money, so it goes into the books."""
+    count = 0
+    for wage in wages.filter(approved=False).select_for_update(of=("self",)):
+        wage.approved = True
+        wage.approved_at = timezone.now()
+        wage.save(update_fields=["approved", "approved_at", "updated_at"])
+        books.post("dailywage", wage, user)
+        count += 1
+    return count

@@ -1,0 +1,44 @@
+{% extends "email/base.html" %}
+{% block title %}{{ kind_label }}{% endblock %}
+{% block content %}
+  <p style="margin:0 0 16px;">New {{ kind_label|lower }} from the public website.</p>
+  {% if invite_sent %}
+  <p style="margin:0 0 16px;padding:12px 14px;background:#f3faf7;border:1px solid #d7ebe2;border-radius:10px;color:#0d7a56;font-weight:700;">
+    Workspace {% if workspace_created %}created{% else %}ready{% endif %} · magic link emailed
+    {% if wallet_balance != None %} · wallet ₹{{ wallet_balance }}{% endif %}
+  </p>
+  {% endif %}
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid #d7ebe2;border-radius:12px;overflow:hidden;margin:0 0 16px;">
+    <tr><td style="padding:10px 14px;background:#f3faf7;font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#0d7a56;font-weight:700;" colspan="2">Lead details</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;width:38%;">Restaurant</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;font-weight:700;">{{ restaurant_name|default:"—" }}</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">Owner</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;">{{ owner_name|default:"—" }}</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">Email</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;"><a href="mailto:{{ email }}" style="color:#0d7a56;">{{ email }}</a></td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">Phone</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;">{{ phone|default:"—" }}</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">City</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;">{{ city|default:"—" }}</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">Type</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;">{{ restaurant_type|default:"—" }}</td></tr>
+    <tr><td style="padding:10px 14px;border-top:1px solid #e8f2ee;color:#66756e;">Est. monthly</td><td style="padding:10px 14px;border-top:1px solid #e8f2ee;font-weight:800;">₹{{ monthly_total }}</td></tr>
+  </table>
+
+  {% if modules %}
+  <p style="margin:0 0 8px;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#0d7a56;font-weight:700;">Modules</p>
+  <ul style="margin:0 0 16px;padding-left:18px;color:#1b2a24;">
+    {% for m in modules %}
+    <li style="margin:0 0 4px;">{{ m.name }} <span style="color:#66756e;">(₹{{ m.price }}/mo)</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <p style="margin:0 0 6px;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#0d7a56;font-weight:700;">Message</p>
+  <p style="margin:0;padding:12px 14px;background:#f7faf9;border-radius:10px;color:#1b2a24;white-space:pre-wrap;">{{ message|default:"—" }}</p>
+{% endblock %}
+{% block cta_row %}
+{% if admin_url %}
+<tr>
+  <td style="padding:0 28px 28px;">
+    <a href="{{ admin_url }}" style="display:inline-block;background:#10241c;color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;padding:13px 22px;border-radius:10px;">
+      Open admin
+    </a>
+  </td>
+</tr>
+{% endif %}
+{% endblock %}

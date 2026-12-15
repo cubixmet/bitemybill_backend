@@ -1,10 +1,12 @@
 from django.contrib.auth import get_user_model
+from django.db import models
 from django.db.models import Prefetch
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts.invite import send_set_password_email
 from apps.billing.services import provision_restaurant
 from apps.common.audit import log_action
 from apps.common.permissions import HasRestaurantAccess, HasRestaurantPermission, IsPlatformAdmin
@@ -64,26 +66,35 @@ class MyRestaurantsView(APIView):
 
 
 class RestaurantDetailView(APIView):
-    permission_classes = [HasRestaurantAccess]
+    permission_classes = [permissions.IsAuthenticated]
 
-    def get(self, request, pk):
+    def _member_restaurant(self, request, pk):
         restaurant = _restaurant_queryset_for_serialize().filter(pk=pk).first()
         if not restaurant:
-            return Response(status=404)
-        if request.user.user_kind != "platform":
-            if not RestaurantMembership.objects.filter(user=request.user, restaurant=restaurant, is_active=True).exists():
-                return Response(status=403)
+            return None, Response(status=404)
+        if getattr(request.user, "user_kind", None) != "platform":
+            if not RestaurantMembership.objects.filter(
+                user=request.user, restaurant=restaurant, is_active=True
+            ).exists():
+                return None, Response(status=403)
+        return restaurant, None
+
+    def get(self, request, pk):
+        restaurant, err = self._member_restaurant(request, pk)
+        if err:
+            return err
         return Response(RestaurantSerializer(restaurant, context={"request": request}).data)
 
     def patch(self, request, pk):
-        restaurant = Restaurant.objects.filter(pk=pk).first()
-        if not restaurant:
-            return Response(status=404)
+        restaurant, err = self._member_restaurant(request, pk)
+        if err:
+            return err
         ser = RestaurantSerializer(restaurant, data=request.data, partial=True, context={"request": request})
         ser.is_valid(raise_exception=True)
         ser.save()
         log_action(request, "restaurant.settings_changed", restaurant, request.data)
-        return Response(ser.data)
+        restaurant = _restaurant_queryset_for_serialize().filter(pk=restaurant.pk).first()
+        return Response(RestaurantSerializer(restaurant, context={"request": request}).data)
 
 
 class RestaurantSettingsView(APIView):
@@ -114,7 +125,9 @@ class MembershipViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         if not getattr(self.request, "restaurant", None):
             return RestaurantMembership.objects.none()
-        return RestaurantMembership.objects.filter(restaurant=self.request.restaurant).select_related("user", "role")
+        return RestaurantMembership.objects.filter(restaurant=self.request.restaurant).select_related(
+            "user", "role"
+        )
 
     def get_serializer_class(self):
         if self.action in ("create", "update", "partial_update"):
@@ -125,10 +138,129 @@ class MembershipViewSet(viewsets.ModelViewSet):
         serializer.save(restaurant=self.request.restaurant)
         log_action(self.request, "membership.created", serializer.instance)
 
+    def perform_update(self, serializer):
+        serializer.save()
+        log_action(self.request, "membership.updated", serializer.instance)
+
+    def perform_destroy(self, instance):
+        log_action(self.request, "membership.removed", instance)
+        instance.delete()
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        return Response(
+            MembershipReadSerializer(serializer.instance).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(MembershipReadSerializer(serializer.instance).data)
+
+    @action(detail=False, methods=["post"], url_path="invite")
+    def invite(self, request):
+        """Create (or reuse) a staff user, attach membership, and email invite link."""
+        email = (request.data.get("email") or "").strip().lower()
+        name = (request.data.get("name") or "").strip()
+        phone = (request.data.get("phone") or "").strip()
+        role_code = (request.data.get("role") or request.data.get("role_code") or "waiter").strip()
+        if not email or "@" not in email:
+            return Response({"email": "Valid email is required"}, status=400)
+        if not name:
+            return Response({"name": "Name is required"}, status=400)
+        role = Role.objects.filter(code=role_code).first()
+        if not role:
+            return Response({"role": f"Unknown role '{role_code}'"}, status=400)
+        if role.code == "owner" and not (
+            getattr(request, "membership", None) and request.membership.role.code == "owner"
+        ):
+            return Response({"role": "Only an owner can invite another owner"}, status=403)
+
+        user = User.objects.filter(email__iexact=email).first()
+        created_user = False
+        if not user:
+            parts = name.split()
+            user = User.objects.create_user(
+                email=email,
+                password=None,
+                display_name=name,
+                first_name=(parts[0] if parts else "")[:30],
+                last_name=(" ".join(parts[1:]) if len(parts) > 1 else "")[:30],
+                phone=phone,
+                user_kind="staff",
+            )
+            user.set_unusable_password()
+            user.save(update_fields=["password"])
+            created_user = True
+        else:
+            updates = []
+            if name and not (user.display_name or "").strip():
+                user.display_name = name
+                user.first_name = name.split(" ")[0][:30]
+                updates.extend(["display_name", "first_name"])
+            if phone and not user.phone:
+                user.phone = phone
+                updates.append("phone")
+            if updates:
+                user.save(update_fields=[*updates, "updated_at"])
+
+        membership, created_mem = RestaurantMembership.objects.get_or_create(
+            user=user,
+            restaurant=request.restaurant,
+            defaults={"role": role, "is_active": True},
+        )
+        if not created_mem:
+            membership.role = role
+            membership.is_active = True
+            membership.save(update_fields=["role", "is_active", "updated_at"])
+
+        invite_sent = False
+        invite_error = ""
+        try:
+            send_set_password_email(user, restaurant_name=request.restaurant.name, invite=True)
+            invite_sent = True
+        except Exception as exc:  # noqa: BLE001 — keep membership even if mail fails
+            invite_error = str(exc)
+
+        log_action(
+            request,
+            "membership.invited",
+            membership,
+            {"email": email, "role": role.code, "created_user": created_user, "invite_sent": invite_sent},
+        )
+        data = MembershipReadSerializer(membership).data
+        data["invite_sent"] = invite_sent
+        data["created_user"] = created_user
+        if invite_error:
+            data["invite_error"] = invite_error
+        return Response(data, status=201 if created_mem or created_user else 200)
+
 
 class RoleListView(APIView):
+    permission_classes = [HasRestaurantAccess]
+
     def get(self, request):
-        return Response(RoleSerializer(Role.objects.prefetch_related("permissions").all(), many=True).data)
+        roles = Role.objects.prefetch_related("permissions").order_by("name")
+        data = RoleSerializer(roles, many=True).data
+        if getattr(request, "restaurant", None):
+            counts = {
+                str(row["role_id"]): row["c"]
+                for row in RestaurantMembership.objects.filter(
+                    restaurant=request.restaurant, is_active=True
+                )
+                .values("role_id")
+                .annotate(c=models.Count("id"))
+            }
+            for row in data:
+                row["users"] = counts.get(str(row["id"]), 0)
+                row["system"] = True
+        return Response(data)
 
 
 class ModuleToggleView(APIView):

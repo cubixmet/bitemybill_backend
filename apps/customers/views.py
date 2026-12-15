@@ -5,9 +5,22 @@ from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from apps.accounting.forms import MONEY_FIELDS, MoneyForm, period, read_form
+from apps.common.audit import log_action
+from apps.common.errors import friendly_errors
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
-from apps.customers.models import CustomerAddress, RestaurantCustomer
+from apps.customers.credit import (
+    credit_report,
+    customer_statement,
+    issue_statement,
+    outstanding,
+    receive_money,
+    statement_status,
+    undo_receipt,
+    with_outstanding,
+)
+from apps.customers.models import CustomerAddress, CustomerReceipt, CustomerStatement, RestaurantCustomer
 from apps.orders.models import Order
 
 
@@ -25,6 +38,7 @@ class CustomerSerializer(serializers.ModelSerializer):
     last_order_at = serializers.DateTimeField(read_only=True, required=False, allow_null=True)
     delivery_completed_count = serializers.IntegerField(read_only=True, required=False)
     segment_flags = serializers.SerializerMethodField()
+    outstanding = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, required=False)
 
     class Meta:
         model = RestaurantCustomer
@@ -48,8 +62,23 @@ class CustomerSerializer(serializers.ModelSerializer):
             "delivery_completed_count",
             "segment_flags",
             "created_at",
+            "credit_enabled",
+            "credit_limit",
+            "monthly_statement",
+            "credit_days",
+            "outstanding",
         )
         read_only_fields = ("points_balance", "enquiry_at")
+        extra_kwargs = {"credit_limit": {"min_value": 0}, "credit_days": {"max_value": 365}}
+
+    def validate(self, attrs):
+        """Letting someone pay later is a manager's decision."""
+        terms = {"credit_enabled", "credit_limit"} & set(attrs)
+        changed = [f for f in terms if attrs[f] != (getattr(self.instance, f) if self.instance else None or False)]
+        membership = getattr(self.context.get("request"), "membership", None)
+        if changed and membership and not membership.has_permission("customers", "Approve"):
+            raise serializers.ValidationError({"detail": "Ask a manager to change this customer's credit"})
+        return attrs
 
     def get_is_app_user(self, obj):
         return bool(obj.user_id) or obj.source == RestaurantCustomer.Source.APP
@@ -81,9 +110,29 @@ class CustomerSerializer(serializers.ModelSerializer):
         return super().update(instance, validated)
 
 
+class ReceiptSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomerReceipt
+        fields = (*MONEY_FIELDS, "customer")
+
+
+class StatementSerializer(serializers.ModelSerializer):
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+
+    class Meta:
+        model = CustomerStatement
+        fields = (
+            "id", "customer", "customer_name", "period_start", "period_end", "opening", "billed", "received", "closing", "due_on"
+        )
+
+    def to_representation(self, obj):
+        return {**super().to_representation(obj), **statement_status(obj)}
+
+
 class CustomerViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "customers"
+    permission_action = None
     queryset = RestaurantCustomer.objects.prefetch_related("addresses")
     serializer_class = CustomerSerializer
     search_fields = ["name", "phone", "email", "enquiry_note"]
@@ -114,12 +163,15 @@ class CustomerViewSet(TenantModelViewSet):
                 ),
             )
         )
+        qs = with_outstanding(qs)
         segment = (self.request.query_params.get("segment") or "").strip().lower()
         source = (self.request.query_params.get("source") or "").strip().lower()
         if source:
             qs = qs.filter(source=source)
         if segment == "enquiries":
             qs = qs.filter(source=RestaurantCustomer.Source.ENQUIRY)
+        elif segment == "credit":
+            qs = qs.filter(Q(credit_enabled=True) | Q(outstanding__gt=0))
         elif segment == "app_users":
             qs = qs.filter(Q(user__isnull=False) | Q(source=RestaurantCustomer.Source.APP))
         elif segment == "delivery_done":
@@ -129,6 +181,53 @@ class CustomerViewSet(TenantModelViewSet):
                 | Q(orders__delivery_job__status="delivered")
             ).distinct()
         return qs
+
+    def perform_destroy(self, instance):
+        if outstanding(instance):
+            raise serializers.ValidationError({"detail": f"{instance.name} still owes money, so they cannot be deleted"})
+        instance.delete()
+
+    @action(detail=False, methods=["get"], url_path="credit-report")
+    def credit_report(self, request):
+        return Response(credit_report(request.restaurant))
+
+    @action(detail=True, methods=["get"])
+    def statement(self, request, pk=None):
+        customer = self.get_object()
+        issued = StatementSerializer(customer.statements.select_related("customer"), many=True).data
+        return Response({**customer_statement(customer, *period(request.query_params, days=90)), "issued": issued})
+
+    @action(detail=True, methods=["post"], url_path="issue-statement")
+    def issue_statement(self, request, pk=None):
+        """Body: {"month": "YYYY-MM"}"""
+        try:
+            start = timezone.datetime.strptime(str(request.data.get("month")), "%Y-%m").date()
+        except ValueError as exc:
+            raise serializers.ValidationError({"month": "Choose a month"}) from exc
+        with friendly_errors():
+            issued = issue_statement(self.get_object(), start)
+        return Response(StatementSerializer(issued).data, status=201)
+
+    @action(detail=True, methods=["post"], permission_scope="billing", permission_action="Create")
+    def receive(self, request, pk=None):
+        """Money from a customer against what they owe. The oldest bills are settled first."""
+        customer = self.get_object()
+        with friendly_errors():
+            receipt = receive_money(customer, read_form(MoneyForm, request), user=request.user)
+        log_action(request, "customer.paid", customer, {"amount": str(receipt.amount)})
+        return Response({**ReceiptSerializer(receipt).data, "outstanding": outstanding(customer)}, status=201)
+
+    @action(detail=True, methods=["post"], url_path="undo-receipt", permission_scope="billing", permission_action="Refund")
+    def undo_receipt(self, request, pk=None):
+        customer = self.get_object()
+        receipt = next((r for r in customer.receipts.all() if str(r.pk) == str(request.data.get("receipt"))), None)
+        if receipt is None:
+            raise serializers.ValidationError({"detail": "Payment not found"})
+        amount = receipt.amount
+        with friendly_errors():
+            undo_receipt(receipt, user=request.user)
+        log_action(request, "customer.payment_undone", customer, {"amount": str(amount)})
+        return Response({"outstanding": outstanding(customer)})
 
     @action(detail=False, methods=["get"])
     def summary(self, request):

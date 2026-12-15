@@ -74,6 +74,74 @@ def test_qa_create_complete_and_upcoming_alarms(todo_ctx):
     assert all(t["id"] != todo_id for t in upcoming2.data)
 
 
+def test_qa_assign_self_and_staff_plus_image(todo_ctx):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from apps.restaurants.models import RestaurantMembership, Role
+
+    c = todo_ctx["c"]
+    restaurant = todo_ctx["restaurant"]
+    owner = RestaurantMembership.objects.get(restaurant=restaurant, role__code="owner").user
+    waiter = _user("qa.todo.waiter@test.com")
+    role = Role.objects.get(code="waiter")
+    RestaurantMembership.objects.create(user=waiter, restaurant=restaurant, role=role, is_active=True)
+    waiter_client = _login("qa.todo.waiter@test.com", restaurant.id)
+
+    self_todo = c.post(
+        "/api/v1/todos/",
+        {"title": "Owner self task", "assigned_to": str(owner.id)},
+        format="json",
+    )
+    assert self_todo.status_code == 201, self_todo.content
+    assert self_todo.data["assigned_to"] == owner.id
+
+    assign_staff = c.post(
+        "/api/v1/todos/",
+        {"title": "For waiter", "assigned_to": str(waiter.id)},
+        format="json",
+    )
+    assert assign_staff.status_code == 201, assign_staff.content
+    assert assign_staff.data["assigned_to"] == waiter.id
+
+    blocked = waiter_client.post(
+        "/api/v1/todos/",
+        {"title": "Steal owner", "assigned_to": str(owner.id)},
+        format="json",
+    )
+    assert blocked.status_code == 400, blocked.content
+
+    waiter_self = waiter_client.post(
+        "/api/v1/todos/",
+        {"title": "My prep list"},
+        format="json",
+    )
+    assert waiter_self.status_code == 201, waiter_self.content
+    assert waiter_self.data["assigned_to"] == waiter.id
+
+    assignees = c.get("/api/v1/todos/assignees/")
+    assert assignees.status_code == 200
+    assert assignees.data["can_assign_others"] is True
+    assert len(assignees.data["assignees"]) >= 2
+
+    waiter_assignees = waiter_client.get("/api/v1/todos/assignees/")
+    assert waiter_assignees.status_code == 200
+    assert waiter_assignees.data["can_assign_others"] is False
+    assert all(a["is_self"] for a in waiter_assignees.data["assignees"])
+
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), color=(20, 160, 80)).save(buf, format="PNG")
+    png = SimpleUploadedFile("note.png", buf.getvalue(), content_type="image/png")
+    with_image = c.post(
+        "/api/v1/todos/",
+        {"title": "Photo check", "image": png, "assigned_to": str(owner.id)},
+        format="multipart",
+    )
+    assert with_image.status_code == 201, with_image.content
+    assert with_image.data.get("image_url")
+
+
 def test_qa_todos_always_provisioned(todo_ctx):
     from apps.billing.models import RestaurantModule
 

@@ -4,6 +4,11 @@ from django.db import models
 from apps.common.models import RestaurantOwnedModel
 
 
+def todo_image_upload_to(instance, filename: str) -> str:
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "jpg"
+    return f"todos/{instance.restaurant_id}/{instance.id}.{ext}"
+
+
 class Todo(RestaurantOwnedModel):
     class Status(models.TextChoices):
         OPEN = "open", "Open"
@@ -33,12 +38,14 @@ class Todo(RestaurantOwnedModel):
         on_delete=models.SET_NULL,
         related_name="assigned_todos",
     )
+    image = models.ImageField(upload_to=todo_image_upload_to, blank=True, null=True)
 
     class Meta:
         ordering = ["status", "due_at", "-created_at"]
         indexes = [
             models.Index(fields=["restaurant", "status"]),
             models.Index(fields=["restaurant", "remind_at"]),
+            models.Index(fields=["restaurant", "assigned_to"]),
         ]
 
     def __str__(self):

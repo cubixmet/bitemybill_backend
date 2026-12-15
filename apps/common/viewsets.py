@@ -1,4 +1,20 @@
+from django.db.models import Model, ProtectedError
+from rest_framework.exceptions import ValidationError
 from rest_framework.viewsets import ModelViewSet
+
+
+def reject_other_restaurants(data, restaurant, field=""):
+    """Refuse any linked record (also inside nested lines) that another restaurant owns."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            reject_other_restaurants(value, restaurant, key)
+    elif isinstance(data, (list, tuple, set)):
+        for value in data:
+            reject_other_restaurants(value, restaurant, field)
+    elif isinstance(data, Model):
+        owner = getattr(data, "restaurant_id", None)
+        if owner and owner != getattr(restaurant, "id", None):
+            raise ValidationError({field or "detail": "This does not belong to this restaurant"})
 
 
 class TenantModelViewSet(ModelViewSet):
@@ -7,6 +23,19 @@ class TenantModelViewSet(ModelViewSet):
     search_fields = []
     ordering_fields = ["created_at"]
     ordering = ["-created_at"]
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        # Runs as part of is_valid(), so views with their own perform_create are covered too.
+        child = getattr(serializer, "child", None) or serializer
+        validate = child.validate
+
+        def validate_with_owner(attrs):
+            reject_other_restaurants(attrs, getattr(self.request, "restaurant", None))
+            return validate(attrs)
+
+        child.validate = validate_with_owner
+        return serializer
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -19,6 +48,12 @@ class TenantModelViewSet(ModelViewSet):
         if "deleted_at" in field_names:
             qs = qs.filter(deleted_at__isnull=True)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError as exc:
+            raise ValidationError({"detail": "This has other records linked to it, so it cannot be deleted"}) from exc
 
     def perform_create(self, serializer):
         kwargs = {}

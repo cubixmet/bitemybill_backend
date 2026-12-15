@@ -32,13 +32,21 @@ class Reward(RestaurantOwnedModel):
         DISCOUNT = "discount", "Discount"
         FREE_ITEM = "free_item", "Free item"
 
+    class DiscountKind(models.TextChoices):
+        FIXED = "fixed", "Fixed amount"
+        PERCENT = "percent", "Percentage"
+
     title = models.CharField(max_length=120)
     kind = models.CharField(max_length=20, choices=Kind.choices)
     points_cost = models.DecimalField(max_digits=10, decimal_places=2)
     min_order = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    discount_kind = models.CharField(max_length=10, choices=DiscountKind.choices, default=DiscountKind.FIXED)
+    # Rupees, or a percentage of the food on the bill.
     discount_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    max_discount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     menu_item = models.ForeignKey("menu.MenuItem", null=True, blank=True, on_delete=models.SET_NULL)
-    eligible_order_types = models.JSONField(default=list)
+    eligible_order_types = models.JSONField(default=list, blank=True)  # empty means every type
+    # How many times one customer may have it.
     usage_limit = models.PositiveIntegerField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
@@ -60,8 +68,17 @@ class LoyaltyLedger(RestaurantOwnedModel):
 
 
 class RewardRedemption(RestaurantOwnedModel):
+    """Points given for a reward. It waits until an order uses it."""
+
+    class Status(models.TextChoices):
+        AVAILABLE = "available", "Ready to use"
+        APPLIED = "applied", "Used"
+        RETURNED = "returned", "Points given back"
+
     customer = models.ForeignKey("customers.RestaurantCustomer", on_delete=models.CASCADE, related_name="redemptions")
     reward = models.ForeignKey(Reward, on_delete=models.PROTECT)
     order = models.ForeignKey("orders.Order", null=True, blank=True, on_delete=models.SET_NULL)
     points_spent = models.DecimalField(max_digits=12, decimal_places=2)
-    status = models.CharField(max_length=20, default="applied")
+    # What it took off the bill.
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.AVAILABLE)

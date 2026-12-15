@@ -1,0 +1,15 @@
+Hi {{ name }},
+
+Thanks for requesting {{ brand_name }}{% if restaurant_name %} for {{ restaurant_name }}{% endif %}.
+Our team will review your module selection and get back to you shortly.
+
+{% if modules %}Selected modules:
+{% for m in modules %}- {{ m.name }}: ₹{{ m.price }}/mo
+{% endfor %}Estimated monthly: ₹{{ monthly_total }}
+{% elif monthly_total %}Estimated monthly total: ₹{{ monthly_total }}
+{% endif %}
+No payment is due yet.
+
+— {{ brand_name }}
+{% if support_email %}Support: {{ support_email }}{% endif %}
+{{ web_url }}

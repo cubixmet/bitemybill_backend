@@ -95,9 +95,13 @@ def test_order_status_transition():
         user=owner,
         data={
             "order_type": "takeaway",
-            "items": [{"name": "Tea", "quantity": 1, "unit_price": "20", "menu_item": item.id}],
+            # Client price is ignored. The line is stored at the menu price.
+            "items": [{"name": "Not tea", "quantity": 1, "unit_price": "1", "menu_item": item.id}],
         },
     )
+    line = order.items.get()
+    assert line.unit_price == Decimal("20")
+    assert line.name == "Tea"
     client = APIClient()
     token = client.post("/api/v1/auth/login/", {"identifier": "ord@test.com", "password": "demo1234"}, format="json").data["access"]
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_X_RESTAURANT_ID=str(restaurant.id))
@@ -358,14 +362,15 @@ def test_loyalty_ledger_redemption():
     restaurant = provision_restaurant(owner=owner, name="Points Place")
     from apps.customers.models import RestaurantCustomer
     from apps.loyalty.models import Reward
-    from apps.loyalty.services import earn_points, redeem_reward
+    from apps.loyalty.services import redeem_reward
 
     guest = RestaurantCustomer.objects.create(restaurant=restaurant, name="Afsal", phone="999", points_balance=Decimal("0"))
-    earn_points(guest, Decimal("200"), restaurant=restaurant, note="order")
+    guest.points_balance = Decimal("200")
+    guest.save()
     guest.refresh_from_db()
     assert guest.points_balance == Decimal("200")
     reward = Reward.objects.create(restaurant=restaurant, title="₹50", points_cost=Decimal("100"), discount_amount=Decimal("50"))
-    redeem_reward(restaurant=restaurant, customer=guest, reward=reward)
+    redeem_reward(customer=guest, reward=reward)
     guest.refresh_from_db()
     assert guest.points_balance == Decimal("100")
 
@@ -469,21 +474,44 @@ def test_customer_data_segments_and_storefront_loyalty():
     assert loy.data["rewards"][0]["title"] == "App ₹40 OFF"
 
 
-def test_razorpay_verify_is_idempotent():
+def test_razorpay_verify_rejects_unproven_payment(settings):
+    """A caller must not credit the wallet by posting an amount and a fake payment id."""
     owner = _user("rzp@test.com")
     restaurant = provision_restaurant(owner=owner, name="Pay Place")
-    from apps.billing.models import Wallet
+    from apps.billing.models import RazorpayOrder, Wallet
 
+    settings.RAZORPAY_KEY_SECRET = "test_secret"
     client = APIClient()
     token = client.post("/api/v1/auth/login/", {"identifier": "rzp@test.com", "password": "demo1234"}, format="json").data["access"]
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_X_RESTAURANT_ID=str(restaurant.id))
-    payload = {"razorpay_payment_id": "pay_test_1", "amount": "500"}
+    before = Wallet.objects.get(restaurant=restaurant).balance
+    forged = client.post(
+        "/api/v1/billing/wallet/verify/",
+        {"razorpay_payment_id": "pay_test_1", "amount": "500"},
+        format="json",
+    )
+    assert forged.status_code == 400
+    assert Wallet.objects.get(restaurant=restaurant).balance == before
+
+    order = RazorpayOrder.objects.create(
+        restaurant=restaurant, user=owner, amount=Decimal("500"), razorpay_order_id="order_test_1"
+    )
+    import hashlib
+    import hmac
+
+    signature = hmac.new(b"test_secret", b"order_test_1|pay_test_1", hashlib.sha256).hexdigest()
+    payload = {
+        "razorpay_order_id": order.razorpay_order_id,
+        "razorpay_payment_id": "pay_test_1",
+        "razorpay_signature": signature,
+        "amount": "99999",
+    }
     a = client.post("/api/v1/billing/wallet/verify/", payload, format="json")
     b = client.post("/api/v1/billing/wallet/verify/", payload, format="json")
     assert a.status_code == 200
     assert b.status_code == 200
-    wallet = Wallet.objects.get(restaurant=restaurant)
-    assert wallet.balance == Decimal("5500")
+    # Credited the stored order amount (500), not the client-supplied 99999.
+    assert Wallet.objects.get(restaurant=restaurant).balance == before + Decimal("500")
 
 
 def test_ws_order_group_requires_membership():

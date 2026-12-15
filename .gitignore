@@ -22,6 +22,7 @@ build/
 # Django — do not commit migrations or runtime artifacts
 **/migrations/
 media/
+private_media/
 staticfiles/
 *.sqlite3
 db.sqlite3

@@ -1,0 +1,28 @@
+{% extends "email/base.html" %}
+{% block title %}We received your request{% endblock %}
+{% block content %}
+  <p style="margin:0 0 14px;">Hi {{ name }},</p>
+  <p style="margin:0 0 14px;">
+    Thanks for requesting {{ brand_name }}{% if restaurant_name %} for <strong>{{ restaurant_name }}</strong>{% endif %}.
+    Our team will review your module selection and get back to you shortly.
+  </p>
+  {% if modules %}
+  <p style="margin:0 0 8px;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#0d7a56;font-weight:700;">Selected modules</p>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 16px;border:1px solid #d7ebe2;border-radius:12px;overflow:hidden;">
+    {% for m in modules %}
+    <tr>
+      <td style="padding:10px 14px;border-bottom:1px solid #e8f2ee;font-size:14px;color:#1b2a24;">{{ m.name }}</td>
+      <td align="right" style="padding:10px 14px;border-bottom:1px solid #e8f2ee;font-size:14px;font-weight:700;color:#10241c;white-space:nowrap;">₹{{ m.price }}/mo</td>
+    </tr>
+    {% endfor %}
+    <tr>
+      <td style="padding:12px 14px;background:#f3faf7;font-size:14px;font-weight:700;">Estimated monthly</td>
+      <td align="right" style="padding:12px 14px;background:#f3faf7;font-size:14px;font-weight:800;color:#0d7a56;">₹{{ monthly_total }}</td>
+    </tr>
+  </table>
+  {% elif monthly_total %}
+  <p style="margin:0 0 14px;">Estimated monthly total: <strong>₹{{ monthly_total }}</strong></p>
+  {% endif %}
+  <p style="margin:0;color:#55665f;font-size:14px;">No payment is due yet — this is just confirmation that we have your request.</p>
+{% endblock %}
+{% block cta_row %}{% endblock %}

@@ -2,6 +2,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from celery.schedules import crontab
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -29,6 +30,7 @@ INSTALLED_APPS = [
     "corsheaders",
     "django_filters",
     "channels",
+    "apps.common",
     "apps.accounts",
     "apps.restaurants",
     "apps.menu",
@@ -44,6 +46,9 @@ INSTALLED_APPS = [
     "apps.delivery",
     "apps.billing",
     "apps.notifications",
+    "apps.documents",
+    "apps.printing",
+    "apps.meal_plans",
     "apps.audit",
     "apps.reports",
 ]
@@ -115,6 +120,8 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
+# Bills and receipts. Never serve this folder: the API checks who may read each file.
+PRIVATE_MEDIA_ROOT = env("PRIVATE_MEDIA_ROOT", "") or BASE_DIR / "private_media"
 
 CORS_ALLOWED_ORIGINS = [
     o.strip()
@@ -184,13 +191,27 @@ REDIS_URL = env("REDIS_URL", "redis://127.0.0.1:6379/0")
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
-        "CONFIG": {"hosts": [REDIS_URL]},
+        # Waiting for news is normal. With redis-py 8's 5 second limit, every quiet screen lost its connection.
+        "CONFIG": {"hosts": [{"address": REDIS_URL, "socket_timeout": None}]},
     }
 }
 
 CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
 CELERY_TIMEZONE = TIME_ZONE
+CELERY_BEAT_SCHEDULE = {
+    "daily-alerts": {"task": "apps.notifications.tasks.daily_alerts", "schedule": crontab(hour=9, minute=0)},
+    "check-prints": {"task": "apps.notifications.tasks.check_prints", "schedule": 60},
+    "push-waiting-alerts": {"task": "apps.notifications.tasks.push_waiting_alerts", "schedule": 300},
+}
+
+# Alerts on phones and browsers (Web Push). With no key of its own, one is made from DJANGO_SECRET_KEY.
+PUSH_ENABLED = env("PUSH_ENABLED", "true").lower() in {"1", "true", "yes"}
+VAPID_PRIVATE_KEY = env("VAPID_PRIVATE_KEY")
+# Push services write here if our messages cause trouble: mailto:someone@example.com or an https page.
+VAPID_SUBJECT = env("VAPID_SUBJECT") or (
+    FRONTEND_RESTAURANT_URL if FRONTEND_RESTAURANT_URL.startswith("https://") else "mailto:noreply@bitemybills.tech"
+)
 
 EMAIL_BACKEND = env("EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend")
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", "BiteMyBills <noreply@bitemybills.tech>")
@@ -199,6 +220,9 @@ EMAIL_PORT = int(env("EMAIL_PORT", "587") or "587")
 EMAIL_HOST_USER = env("EMAIL_HOST_USER")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD")
 EMAIL_USE_TLS = env("EMAIL_USE_TLS", "true").lower() in {"1", "true", "yes"}
+# Comma-separated inbox(es) for website setup/contact leads
+LEADS_NOTIFY_EMAIL = env("LEADS_NOTIFY_EMAIL", EMAIL_HOST_USER or "hello@cubixmet.com")
+OTP_EXPIRY_MINUTES = int(env("OTP_EXPIRY_MINUTES", "10") or "10")
 
 RAZORPAY_KEY_ID = env("RAZORPAY_KEY_ID")
 RAZORPAY_KEY_SECRET = env("RAZORPAY_KEY_SECRET")

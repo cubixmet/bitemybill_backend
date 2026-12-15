@@ -259,7 +259,7 @@ def test_qa_gst_summary_inclusive_and_exclusive(acct_ctx):
         payment_status="paid",
         subtotal=Decimal("1000"),
         tax=Decimal("50"),
-        total=Decimal("1000"),
+        total=Decimal("1050"),
         placed_at=date.today().isoformat() + "T12:00:00Z",
     )
     # placed_at needs datetime — fix if model requires
@@ -329,7 +329,7 @@ def test_qa_sync_sales_and_expenses_idempotent(acct_ctx):
     # second sync should not duplicate posted refs — journals list may still return existing
     from apps.accounting.models import JournalEntry
 
-    sales_refs = JournalEntry.objects.filter(restaurant=r, reference__startswith=f"sales:{r.id}:{today}").count()
+    sales_refs = JournalEntry.objects.filter(restaurant=r, reference__startswith="order:").count()
     assert sales_refs == 1
     exp_refs = JournalEntry.objects.filter(restaurant=r, reference__startswith="expense:").count()
     assert exp_refs == 1

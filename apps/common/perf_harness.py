@@ -20,16 +20,20 @@ _UUID_RE = __import__("re").compile(
     __import__("re").I,
 )
 
+# Both change with the calendar, so a stored snapshot must not depend on them.
+_DATE_RE = __import__("re").compile(r"^\d{4}-\d{2}-\d{2}$")
+_JOURNAL_MONTH_RE = __import__("re").compile(r"^JV-\d{6}-")
+
 
 def contract_shape(data: Any) -> Any:
     """
     Compare API contracts without brittle per-run UUIDs/timestamps.
     - UUID strings → "<uuid>"
-    - ISO datetimes → "<datetime>"
+    - ISO datetimes → "<datetime>", plain dates → "<date>"
     - list lengths preserved; first element shape used when list non-empty
     """
     if isinstance(data, dict):
-        return {k: contract_shape(v) for k, v in data.items()}
+        return {k: "<hour>" if k == "hour" else contract_shape(v) for k, v in data.items()}
     if isinstance(data, list):
         if not data:
             return []
@@ -42,7 +46,9 @@ def contract_shape(data: Any) -> Any:
             return "<uuid>"
         if len(data) >= 10 and "T" in data and data[:4].isdigit():
             return "<datetime>"
-        return data
+        if _DATE_RE.match(data):
+            return "<date>"
+        return _JOURNAL_MONTH_RE.sub("JV-<month>-", data)
     if isinstance(data, bool) or data is None:
         return data
     if isinstance(data, (int, float)):
