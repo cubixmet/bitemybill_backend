@@ -19,8 +19,6 @@ def _can_assign_others(request) -> bool:
     membership = getattr(request, "membership", None)
     if not membership:
         return False
-    if membership.role.code in ("owner", "manager"):
-        return True
     return membership.has_permission("users", "Edit")
 
 

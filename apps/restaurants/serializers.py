@@ -38,6 +38,9 @@ class RestaurantSerializer(serializers.ModelSerializer):
     role = serializers.SerializerMethodField()
     # The GST rates a dish can have. They are managed at current/gst-slabs/.
     tax_slabs = serializers.SerializerMethodField()
+    role_name = serializers.SerializerMethodField()
+    # What the signed-in person may do here, as "menu:View".
+    permissions = serializers.SerializerMethodField()
     pwa_url = serializers.CharField(read_only=True)
     pwa_host = serializers.CharField(read_only=True)
 
@@ -72,6 +75,8 @@ class RestaurantSerializer(serializers.ModelSerializer):
             "settings",
             "modules",
             "role",
+            "role_name",
+            "permissions",
             "tax_slabs",
         )
         read_only_fields = (
@@ -102,18 +107,27 @@ class RestaurantSerializer(serializers.ModelSerializer):
             RestaurantModule.objects.filter(restaurant=obj, enabled=True).values_list("module__code", flat=True)
         )
 
-    def get_role(self, obj):
+    def _my_role(self, obj):
         request = self.context.get("request")
         if not request or not request.user.is_authenticated:
             return None
         cache = getattr(obj, "_prefetched_objects_cache", None)
         if cache is not None and "memberships" in cache:
-            for mem in obj.memberships.all():
-                if mem.user_id == request.user.id and mem.is_active:
-                    return mem.role.code if mem.role_id else None
-            return None
-        mem = obj.memberships.filter(user=request.user, is_active=True).select_related("role").first()
-        return mem.role.code if mem else None
+            return next((m.role for m in obj.memberships.all() if m.user_id == request.user.id and m.is_active), None)
+        member = obj.memberships.filter(user=request.user, is_active=True).select_related("role").first()
+        return member.role if member else None
+
+    def get_role(self, obj):
+        role = self._my_role(obj)
+        return role.code if role else None
+
+    def get_role_name(self, obj):
+        role = self._my_role(obj)
+        return role.name if role else ""
+
+    def get_permissions(self, obj):
+        role = self._my_role(obj)
+        return sorted(f"{scope}:{action}" for scope, action in role.grants()) if role else []
 
 
 class MembershipWriteSerializer(serializers.ModelSerializer):
@@ -149,18 +163,6 @@ class MembershipReadSerializer(serializers.ModelSerializer):
 
     def get_has_usable_password(self, obj):
         return bool(obj.user.has_usable_password())
-
-
-class RoleSerializer(serializers.ModelSerializer):
-    permissions = serializers.SerializerMethodField()
-    system = serializers.BooleanField(source="is_system", read_only=True)
-
-    class Meta:
-        model = Role
-        fields = ("id", "code", "name", "description", "permissions", "system", "is_system")
-
-    def get_permissions(self, obj):
-        return [f"{p.scope}:{p.action}" for p in obj.permissions.all()]
 
 
 class CatalogModuleSerializer(serializers.ModelSerializer):

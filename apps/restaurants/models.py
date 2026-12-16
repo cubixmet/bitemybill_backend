@@ -179,6 +179,15 @@ class Permission(TimeStampedModel):
 
 
 class Role(TimeStampedModel):
+    """What someone may do.
+
+    Owner is fixed: one role for everybody, with full access. The other roles belong to a restaurant,
+    which changes them as it likes. Those without a restaurant are the starting set it gets a copy of.
+    """
+
+    OWNER = "owner"
+
+    restaurant = models.ForeignKey(Restaurant, null=True, blank=True, on_delete=models.CASCADE, related_name="roles")
     code = models.CharField(max_length=40, unique=True)
     name = models.CharField(max_length=80)
     description = models.CharField(max_length=255, blank=True)
@@ -188,11 +197,47 @@ class Role(TimeStampedModel):
     def __str__(self):
         return self.name
 
+    @property
+    def is_owner(self) -> bool:
+        return self.code == self.OWNER
+
+    def grants(self) -> set[tuple[str, str]]:
+        if self.is_owner:
+            return {(scope, action) for scope in PERMISSION_SCOPES for action in PERMISSION_ACTIONS}
+        return {(p.scope, p.action) for p in self.permissions.all()}
+
+    @classmethod
+    def starting_code(cls, code, restaurant_id) -> str:
+        return f"{code}-{restaurant_id.hex[:12]}"
+
+    @classmethod
+    def available_to(cls, restaurant):
+        return cls.objects.filter(models.Q(restaurant=restaurant) | models.Q(restaurant=None, code=cls.OWNER))
+
+    @classmethod
+    @transaction.atomic
+    def give_starting_set(cls, restaurant):
+        """Copy the starting roles to a restaurant that has none, and move its people over to them."""
+        if cls.objects.filter(restaurant=restaurant).exists():
+            return 0
+        starting = cls.objects.filter(restaurant=None, is_system=True).exclude(code=cls.OWNER)
+        for role in starting.prefetch_related("permissions"):
+            own = cls.objects.create(
+                restaurant=restaurant,
+                code=cls.starting_code(role.code, restaurant.pk),
+                name=role.name,
+                description=role.description,
+                is_system=False,
+            )
+            own.permissions.set(role.permissions.all())
+            RestaurantMembership.objects.filter(restaurant=restaurant, role=role).update(role=own)
+        return len(starting)
+
 
 class RestaurantMembership(TimeStampedModel):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="memberships")
     restaurant = models.ForeignKey(Restaurant, on_delete=models.CASCADE, related_name="memberships")
-    role = models.ForeignKey(Role, on_delete=models.PROTECT, related_name="memberships")
+    role = models.ForeignKey(Role, on_delete=models.RESTRICT, related_name="memberships")
     is_active = models.BooleanField(default=True)
     pos_pin = models.CharField(max_length=128, blank=True)
 
@@ -200,7 +245,7 @@ class RestaurantMembership(TimeStampedModel):
         unique_together = ("user", "restaurant")
 
     def has_permission(self, scope: str, action: str = "View") -> bool:
-        if self.role.code == "owner":
+        if self.role.is_owner:
             return True
         return self.role.permissions.filter(scope=scope, action=action).exists()
 

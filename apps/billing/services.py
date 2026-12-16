@@ -199,7 +199,8 @@ def fulfill_setup_request(lead, *, mods=None, send_invite: bool = True) -> dict:
 
 
 def unique_slug(name: str) -> str:
-    base = slugify(name)[:60] or "restaurant"
+    # The slug is also the web address ({slug}-app.…), where a part holds 63 characters and no "_".
+    base = slugify(name).replace("_", "-")[:50].strip("-") or "restaurant"
     slug = base
     i = 2
     while Restaurant.objects.filter(slug=slug).exists():
@@ -227,6 +228,7 @@ def provision_restaurant(*, owner, name, restaurant_type="", address="", owner_n
     Wallet.objects.create(restaurant=restaurant, balance=Decimal("0"))
     owner_role = Role.objects.get(code="owner")
     RestaurantMembership.objects.create(user=owner, restaurant=restaurant, role=owner_role)
+    Role.give_starting_set(restaurant)
     codes = list(modules or DEFAULT_MODULES)
     codes = resolve_module_codes(codes) or list(DEFAULT_MODULES)
     # Free todos module is always on — never billed

@@ -161,7 +161,9 @@ class Command(BaseCommand):
                 from apps.expenses.defaults import ensure_default_expense_categories
 
                 ensure_default_expense_categories(restaurant)
-            role = Role.objects.get(code=spec["role"])
+            Role.give_starting_set(restaurant)
+            codes = (spec["role"], Role.starting_code(spec["role"], restaurant.pk))
+            role = Role.available_to(restaurant).get(code__in=codes)
             mem, _ = RestaurantMembership.objects.get_or_create(
                 user=ahmed, restaurant=restaurant, defaults={"role": role}
             )

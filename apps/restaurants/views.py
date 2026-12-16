@@ -1,5 +1,5 @@
 from django.contrib.auth import get_user_model
-from django.db import models
+from django.db import transaction
 from django.db.models import Prefetch
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
@@ -9,14 +9,14 @@ from rest_framework.views import APIView
 from apps.accounts.invite import send_set_password_email
 from apps.billing.services import provision_restaurant
 from apps.common.audit import changes_between, log_action, snapshot
-from apps.common.permissions import HasRestaurantAccess, HasRestaurantPermission, IsPlatformAdmin
+from apps.common.permissions import HasRestaurantPermission
 from apps.restaurants.models import Restaurant, RestaurantMembership, RestaurantSettings, Role
+from apps.restaurants.roles import check_may_give, check_role_belongs, keep_an_owner
 from apps.restaurants.serializers import (
     CatalogModuleSerializer,
     MembershipReadSerializer,
     MembershipWriteSerializer,
     RestaurantSerializer,
-    RoleSerializer,
     SettingsSerializer,
 )
 from apps.billing.models import CatalogModule, RestaurantModule
@@ -33,7 +33,9 @@ def _restaurant_queryset_for_serialize():
         ),
         Prefetch(
             "memberships",
-            queryset=RestaurantMembership.objects.filter(is_active=True).select_related("role", "user"),
+            queryset=RestaurantMembership.objects.filter(is_active=True)
+            .select_related("role", "user")
+            .prefetch_related("role__permissions"),
         ),
     )
 
@@ -149,16 +151,33 @@ class MembershipViewSet(viewsets.ModelViewSet):
             return MembershipWriteSerializer
         return MembershipReadSerializer
 
+    def _check_new_role(self, role):
+        check_role_belongs(self.request.restaurant, role)
+        check_may_give(self.request, role)
+
     def perform_create(self, serializer):
+        self._check_new_role(serializer.validated_data["role"])
         serializer.save(restaurant=self.request.restaurant)
         log_action(self.request, "membership.created", serializer.instance, {"role": serializer.instance.role.name})
 
     def perform_update(self, serializer):
-        before = snapshot(serializer.instance)
+        member, wanted = serializer.instance, serializer.validated_data
+        check_may_give(self.request, member.role)
+        # A membership stays with its person. Someone else gets their own.
+        wanted.pop("user", None)
+        role = wanted.get("role", member.role)
+        if role != member.role:
+            self._check_new_role(role)
+        if not role.is_owner or not wanted.get("is_active", True):
+            keep_an_owner(member)
+        before = snapshot(member)
         member = serializer.save()
         log_action(self.request, "membership.updated", member, {"changes": changes_between(member, before, snapshot(member))})
 
+    @transaction.atomic
     def perform_destroy(self, instance):
+        check_may_give(self.request, instance.role)
+        keep_an_owner(instance)
         log_action(self.request, "membership.removed", instance)
         instance.delete()
 
@@ -171,6 +190,7 @@ class MembershipViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
         )
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", False)
         instance = self.get_object()
@@ -180,6 +200,7 @@ class MembershipViewSet(viewsets.ModelViewSet):
         return Response(MembershipReadSerializer(serializer.instance).data)
 
     @action(detail=False, methods=["post"], url_path="invite")
+    @transaction.atomic
     def invite(self, request):
         """Create (or reuse) a staff user, attach membership, and email invite link."""
         email = (request.data.get("email") or "").strip().lower()
@@ -190,15 +211,18 @@ class MembershipViewSet(viewsets.ModelViewSet):
             return Response({"email": "Valid email is required"}, status=400)
         if not name:
             return Response({"name": "Name is required"}, status=400)
-        role = Role.objects.filter(code=role_code).first()
+        codes = (role_code, Role.starting_code(role_code, request.restaurant.pk))
+        role = Role.available_to(request.restaurant).filter(code__in=codes).first()
         if not role:
-            return Response({"role": f"Unknown role '{role_code}'"}, status=400)
-        if role.code == "owner" and not (
-            getattr(request, "membership", None) and request.membership.role.code == "owner"
-        ):
-            return Response({"role": "Only an owner can invite another owner"}, status=403)
+            return Response({"role": "Choose one of this restaurant's roles"}, status=400)
+        check_may_give(request, role)
 
         user = User.objects.filter(email__iexact=email).first()
+        already = RestaurantMembership.objects.filter(user=user, restaurant=request.restaurant).first() if user else None
+        if already:
+            check_may_give(request, already.role)
+            if not role.is_owner:
+                keep_an_owner(already)
         created_user = False
         if not user:
             parts = name.split()
@@ -256,27 +280,6 @@ class MembershipViewSet(viewsets.ModelViewSet):
         if invite_error:
             data["invite_error"] = invite_error
         return Response(data, status=201 if created_mem or created_user else 200)
-
-
-class RoleListView(APIView):
-    permission_classes = [HasRestaurantAccess]
-
-    def get(self, request):
-        roles = Role.objects.prefetch_related("permissions").order_by("name")
-        data = RoleSerializer(roles, many=True).data
-        if getattr(request, "restaurant", None):
-            counts = {
-                str(row["role_id"]): row["c"]
-                for row in RestaurantMembership.objects.filter(
-                    restaurant=request.restaurant, is_active=True
-                )
-                .values("role_id")
-                .annotate(c=models.Count("id"))
-            }
-            for row in data:
-                row["users"] = counts.get(str(row["id"]), 0)
-                row["system"] = True
-        return Response(data)
 
 
 class ModuleToggleView(APIView):

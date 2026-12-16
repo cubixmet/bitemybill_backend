@@ -1,0 +1,8 @@
+[Unit]
+Description=HTTPS for the restaurants' customer apps
+After=network-online.target postgresql@16-main.service nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/bitemybills-storefront-https
+TimeoutStartSec=3600

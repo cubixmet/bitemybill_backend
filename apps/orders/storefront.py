@@ -50,6 +50,7 @@ class StorefrontHomeView(StorefrontMixin, APIView):
                 "slug": r.slug,
                 "description": r.description,
                 "address": r.address,
+                "city": r.city,
                 "phone": r.phone,
                 "theme": r.theme,
                 "pwa_url": r.pwa_url,
