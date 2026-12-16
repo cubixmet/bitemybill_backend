@@ -79,7 +79,10 @@ class RestaurantSerializer(serializers.ModelSerializer):
             "grace_months_used",
             "outstanding_amount",
             "slug",
+            # The web address has its own screen, which checks it. Archiving is for the platform.
+            "custom_domain",
             "custom_domain_status",
+            "is_archived",
             "pwa_url",
             "pwa_host",
         )

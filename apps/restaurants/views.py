@@ -80,10 +80,16 @@ class RestaurantDetailView(APIView):
         if not restaurant:
             return None, Response(status=404)
         if getattr(request.user, "user_kind", None) != "platform":
-            if not RestaurantMembership.objects.filter(
-                user=request.user, restaurant=restaurant, is_active=True
-            ).exists():
+            # The restaurant in the address counts, not the one the person is working in.
+            member = (
+                RestaurantMembership.objects.filter(user=request.user, restaurant=restaurant, is_active=True)
+                .select_related("role")
+                .first()
+            )
+            if member is None:
                 return None, Response(status=403)
+            if request.method not in permissions.SAFE_METHODS and not member.has_permission("settings", "Edit"):
+                self.permission_denied(request, message="Only people who can edit Settings can change these details")
         return restaurant, None
 
     def get(self, request, pk):
