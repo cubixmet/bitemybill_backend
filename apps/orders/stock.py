@@ -123,8 +123,16 @@ def consume_order_stock(order: Order, user=None):
         books.post("order_stock", order, user)
 
 
+# The guest has it.
+_HANDED_OVER = (Order.Status.SERVED, Order.Status.PICKED_UP, Order.Status.OUT_FOR_DELIVERY, Order.Status.COMPLETED)
+
+
 def _cooking_started(order, line):
+    """Whether cancelling loses the food. Something sold as it is, like a bottle of water, is never
+    cooked, so it goes back on the shelf until the guest has it."""
     stages = KitchenTicket.objects.filter(lines__order_item=line).values_list("stage", flat=True)
+    if line.menu_item and line.menu_item.stock_item_id:
+        return KitchenTicket.Stage.COMPLETED in stages or order.status in _HANDED_OVER
     not_started = (Order.Status.PENDING, Order.Status.CONFIRMED)
     return any(stage != KitchenTicket.Stage.NEW for stage in stages) or order.status not in not_started
 
@@ -197,7 +205,7 @@ def release_order_stock(order: Order, user=None):
 
     Not started: everything goes back. Already cooking: the food is gone, so it becomes wastage.
     """
-    lines = list(order.items.filter(stock_status=OrderItem.StockStatus.DEDUCTED))
+    lines = list(order.items.filter(stock_status=OrderItem.StockStatus.DEDUCTED).select_related("menu_item"))
     parts = [(line, Decimal("1"), _cooking_started(order, line)) for line in lines]
     _put_back(order, parts, user, "Order cancelled")
     for line, _, wasted in parts:

@@ -5,7 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal as D
 from importlib import import_module
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from django.apps import apps as django_apps
@@ -550,3 +552,140 @@ def test_dish_profit_uses_the_cost_at_the_time_of_sale(shop):
     assert (lunch["sales"], lunch["food_cost"], lunch["profit"], lunch["sold"]) == (D("99.00"), D("38.00"), D("61.00"), 1)
     assert (tea["sales"], tea["profit"], tea["sales_without_cost"]) == (D("81.00"), None, 1)
     assert len(shop.api.get("/api/v1/reports/dish-profit/", {"combos": "1"}).data["rows"]) == 1
+
+
+# --- audit: things that must never happen ---------------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+def test_editing_an_item_during_a_sale_keeps_the_sale():
+    """The edit reads 10 kg, a sale takes 0.4 kg, then the edit saves. The stock must stay 9.6 kg."""
+    shop = _shop()
+    order = _order(shop, (shop.meal, 2))
+    from apps.inventory.views import InventoryItemSerializer
+
+    reading, sold = Event(), Event()
+    original = InventoryItemSerializer.validate_name
+
+    def slow(self, value):
+        reading.set()
+        sold.wait(1)  # with the row held, the sale cannot finish until this edit is done
+        return original(self, value)
+
+    def sell():
+        try:
+            reading.wait(5)
+            send_kot(Order.objects.get(pk=order.pk), shop.owner)
+            sold.set()
+        finally:
+            connection.close()
+
+    with patch.object(InventoryItemSerializer, "validate_name", slow), ThreadPoolExecutor(1) as pool:
+        sale = pool.submit(sell)
+        res = shop.api.patch(f"/api/v1/inventory/items/{shop.rice.id}/", {"name": "Matta rice"}, format="json")
+        sale.result()
+    assert res.status_code == 200
+    shop.rice.refresh_from_db()
+    assert (shop.rice.name, _stock(shop.rice)) == ("Matta rice", D("9.6"))
+
+
+def _ready_recipe(shop):
+    recipe = Recipe.objects.create(restaurant=shop.restaurant, name="Rice pot", yield_qty=10, yield_unit="Plates", prep_type="Pre-prepared")
+    recipe.ingredients.create(inventory_item=shop.rice, quantity=2, unit_code="kg")
+    batch = ProductionBatch.objects.create(restaurant=shop.restaurant, recipe=recipe, product_name="Rice pot", planned_qty=10)
+    return recipe, batch, f"/api/v1/production/batches/{batch.id}/"
+
+
+@pytest.mark.parametrize("made", ["0", "-3", "abc", "NaN"])
+def test_a_batch_needs_a_real_amount(shop, made):
+    """0 used to be read as "nothing typed", which stocked the whole planned amount."""
+    _, batch, url = _ready_recipe(shop)
+    assert shop.api.post(f"{url}complete/", {"actual_qty": made}, format="json").status_code == 400
+    batch.refresh_from_db()
+    assert (batch.posted, _stock(shop.rice)) == (False, D("10"))
+
+
+def test_a_batch_planned_before_its_recipe_changed_is_not_posted(shop):
+    recipe, _, url = _ready_recipe(shop)
+    Recipe.objects.filter(pk=recipe.pk).update(prep_type="Made to Order")
+    assert shop.api.post(f"{url}complete/", {"actual_qty": 10}, format="json").status_code == 400
+    assert _stock(shop.rice) == D("10")
+
+
+def test_leftovers_written_off_match_the_stock(shop):
+    recipe, batch, url = _ready_recipe(shop)
+    assert shop.api.post(f"{url}complete/", {"actual_qty": 10}, format="json").status_code == 200
+    assert shop.api.post(f"{url}balance-waste/", {"quantity": "12"}, format="json").status_code == 400
+    assert shop.api.post(f"{url}balance-waste/", {"quantity": "4"}, format="json").status_code == 200
+    batch.refresh_from_db()
+    recipe.refresh_from_db()
+    assert (batch.wastage_qty, _stock(recipe.output_item)) == (D("4"), D("6"))
+
+
+def test_cooking_without_a_ticket_still_takes_stock(shop):
+    order = _order(shop, (shop.meal, 1))
+    url = f"/api/v1/orders/{order.id}/"
+    shop.api.post(f"{url}transition/", {"status": "preparing"}, format="json")
+    assert _stock(shop.rice) == D("9.8")
+    for status in ("ready", "completed"):
+        shop.api.post(f"{url}transition/", {"status": status}, format="json")
+    assert _stock(shop.rice) == D("9.8")
+
+
+def test_a_cancelled_bottle_goes_back_but_cooked_food_does_not(shop):
+    order = _order(shop, (shop.meal, 1), (shop.bottle, 2))
+    ticket = send_kot(order, shop.owner)
+    shop.api.patch(f"/api/v1/kitchen/{ticket.id}/", {"stage": "preparing"}, format="json")
+    assert (_stock(shop.rice), _stock(shop.water)) == (D("9.8"), D("22"))
+    shop.api.post(f"/api/v1/orders/{order.id}/cancel/")
+    assert (_stock(shop.rice), _stock(shop.water)) == (D("9.8"), D("24"))
+    served = _order(shop, (shop.bottle, 2))
+    send_kot(served, shop.owner)
+    shop.api.post(f"/api/v1/orders/{served.id}/transition/", {"status": "served"}, format="json")
+    shop.api.post(f"/api/v1/orders/{served.id}/cancel/")
+    assert _stock(shop.water) == D("22")
+
+
+def test_refund_does_not_move_stock(shop):
+    order = _order(shop, (shop.meal, 1))
+    send_kot(order, shop.owner)
+    collect_payment(order, "Cash", shop.owner)
+    before = InventoryLedger.objects.count()
+    res = shop.api.post(f"/api/v1/orders/{order.id}/refund/", {"method": "Cash", "reason": "Cold food"}, format="json")
+    assert (res.status_code, InventoryLedger.objects.count(), _stock(shop.rice)) == (200, before, D("9.8"))
+
+
+def test_a_pack_in_use_stays(shop):
+    url = f"/api/v1/inventory/items/{shop.rice.id}/"
+    shop.api.patch(url, {"packs": [{"code": "bag", "factor": "25"}]}, format="json")
+    line = shop.recipe.ingredients.get(inventory_item=shop.rice)
+    line.unit_code, line.quantity, line.wastage_qty = "Bag", D("0.04"), 0
+    line.save()
+    assert shop.api.patch(url, {"packs": []}, format="json").status_code == 400
+    assert shop.api.patch(url, {"packs": [{"code": "bag", "factor": "50"}]}, format="json").status_code == 200
+
+
+def test_an_item_on_an_open_purchase_stays(shop):
+    salt = _item(shop, "Salt", "kg", "0", "20")
+    supplier = Supplier.objects.create(restaurant=shop.restaurant, name="Nila")
+    body = {"supplier": str(supplier.id), "lines": [{"item": str(salt.id), "quantity": "2", "unit_cost": "20"}]}
+    po = shop.api.post("/api/v1/inventory/purchases/", body, format="json").data
+    assert shop.api.delete(f"/api/v1/inventory/items/{salt.id}/").status_code == 400
+    assert shop.api.delete(f"/api/v1/inventory/purchases/{po['id']}/").status_code == 204
+    assert shop.api.delete(f"/api/v1/inventory/items/{salt.id}/").status_code == 204
+
+
+def test_purchase_numbers_do_not_repeat(shop):
+    supplier = Supplier.objects.create(restaurant=shop.restaurant, name="Nila")
+    body = {"supplier": str(supplier.id), "lines": [{"item": str(shop.rice.id), "quantity": "1", "unit_cost": "20"}]}
+    made = [shop.api.post("/api/v1/inventory/purchases/", body, format="json").data for _ in range(2)]
+    shop.api.delete(f"/api/v1/inventory/purchases/{made[0]['id']}/")
+    assert shop.api.post("/api/v1/inventory/purchases/", body, format="json").data["number"] == "PO-0003"
+
+
+def test_tiny_changes_leave_no_empty_records(shop):
+    before = InventoryLedger.objects.count()
+    for path, body in (("adjust", {}), ("waste", {"waste_kind": "loss", "waste_reason": "spoiled"})):
+        res = shop.api.post(f"/api/v1/inventory/items/{shop.rice.id}/{path}/", {"quantity": "0.00001", **body}, format="json")
+        assert res.status_code == 400
+    assert InventoryLedger.objects.count() == before

@@ -147,6 +147,8 @@ def post_ledger(
     same moment cannot overwrite each other.
     """
     quantity = Decimal(quantity).quantize(QTY, ROUND_HALF_UP)
+    if not quantity and source is None:
+        raise ValueError("That quantity is too small to record")
     InventoryItem.objects.select_for_update(no_key=True).get(pk=item.pk)
     if request_id:
         earlier = InventoryLedger.objects.filter(restaurant=restaurant, request_id=request_id).first()

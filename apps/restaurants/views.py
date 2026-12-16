@@ -26,6 +26,7 @@ User = get_user_model()
 
 def _restaurant_queryset_for_serialize():
     return Restaurant.objects.select_related("settings").prefetch_related(
+        "restaurants_taxslabs",
         Prefetch(
             "enabled_modules",
             queryset=RestaurantModule.objects.filter(enabled=True).select_related("module"),

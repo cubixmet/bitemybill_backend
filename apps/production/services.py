@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 
@@ -68,6 +68,16 @@ def _post_finished_balance_waste(*, batch: ProductionBatch, qty: Decimal, user=N
     )
 
 
+def _amount(value, label) -> Decimal:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite() or number < 0:
+        raise ValueError(f"Enter {label} as a number")
+    return number
+
+
 def _lock_batch(batch: ProductionBatch):
     """A double click must not use up the ingredients twice."""
     ProductionBatch.objects.select_for_update(no_key=True).get(pk=batch.pk)
@@ -87,11 +97,14 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
         return batch
     if batch.status == ProductionBatch.Status.CANCELLED:
         raise ValueError("This batch was cancelled")
+    if batch.recipe.cooked_to_order:
+        # The recipe changed after the batch was planned. Each sale takes its ingredients now.
+        raise ValueError(f"{batch.recipe.name} is made to order now, so a batch would take its ingredients twice")
     if actual is not None:
-        batch.actual_qty = Decimal(actual)
-    leftover = Decimal(wastage) if wastage is not None else Decimal(batch.wastage_qty or 0)
-    if leftover < 0:
-        leftover = Decimal("0")
+        batch.actual_qty = _amount(actual, "how much was made")
+        if not batch.actual_qty:
+            raise ValueError("Enter how much was made. If it was all spoiled, enter the same amount as left over")
+    leftover = _amount(batch.wastage_qty if wastage is None else wastage, "what was left over")
 
     produced = batch.actual_qty or batch.planned_qty
     if leftover > produced:
@@ -168,12 +181,21 @@ def record_balance_waste(batch: ProductionBatch, *, quantity: Decimal, user=None
     After service: leftover finished food still on hand becomes wastage.
     Deducts from recipe output inventory and accumulates on batch.wastage_qty.
     """
-    qty = Decimal(quantity)
+    qty = _amount(quantity, "what was left over")
     if qty <= 0:
         raise ValueError("Balance wastage quantity must be greater than zero")
     _lock_batch(batch)
     if batch.status != ProductionBatch.Status.COMPLETED:
         raise ValueError("Complete the batch before recording leftover balance wastage")
+    output = ensure_output_item(batch.recipe)
+    if output:
+        # The batch must say what really left stock, so no more than is on hand can be written off.
+        lock_items([output])
+        output.refresh_from_db(fields=["quantity"])
+        wanted = UnitBook().convert_yield(qty, batch.recipe.yield_unit, output)
+        if wanted > output.quantity > 0:
+            left = f"{output.quantity.normalize():f} {output.unit.code}"
+            raise ValueError(f"Only {left} of {output.name} is left in stock")
 
     entry = _post_finished_balance_waste(
         batch=batch,

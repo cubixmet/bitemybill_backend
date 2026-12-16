@@ -1,11 +1,13 @@
 import hashlib
 import secrets
 
+from decimal import Decimal
+
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
-from apps.common.models import TimeStampedModel
+from apps.common.models import RestaurantOwnedModel, TimeStampedModel
 from apps.restaurants.constants import PERMISSION_ACTIONS, PERMISSION_SCOPES
 from apps.restaurants.storefront_hosts import storefront_host, storefront_subdomain, storefront_url
 
@@ -118,7 +120,44 @@ class RestaurantSettings(TimeStampedModel):
             self.order_types = ["Dine-in", "Takeaway", "Delivery"]
         if not self.payment_methods:
             self.payment_methods = ["Cash", "UPI", "Card"]
-        super().save(*args, **kwargs)
+        is_new = self._state.adding
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            TaxSlab.ensure(self.restaurant_id, self.tax_rate, *([TaxSlab.USUAL_RATE] if is_new else []))
+
+
+class TaxSlab(RestaurantOwnedModel):
+    """One GST rate a restaurant charges.
+
+    The default slab is the one whose rate is `RestaurantSettings.tax_rate`. A dish with a rate of
+    its own (`MenuItem.tax_rate`) uses the slab with that rate. Rates are unique in a restaurant, so
+    neither needs a second link that could disagree.
+    """
+
+    USUAL_RATE = Decimal("5")
+
+    name = models.CharField(max_length=40)
+    rate = models.DecimalField(max_digits=5, decimal_places=2)
+
+    class Meta:
+        ordering = ["rate"]
+        constraints = [
+            models.UniqueConstraint(fields=["restaurant", "rate"], name="tax_slab_rate_once"),
+            models.CheckConstraint(condition=models.Q(rate__gte=0, rate__lte=100), name="tax_slab_rate_range"),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    @staticmethod
+    def usual_name(rate) -> str:
+        return f"GST {Decimal(str(rate)).normalize():f}%"
+
+    @classmethod
+    def ensure(cls, restaurant_id, *rates):
+        """Make a slab for each rate that has none."""
+        for rate in {Decimal(str(rate)).quantize(Decimal("0.01")) for rate in rates}:
+            cls.objects.get_or_create(restaurant_id=restaurant_id, rate=rate, defaults={"name": cls.usual_name(rate)})
 
 
 class RestaurantTheme(TimeStampedModel):

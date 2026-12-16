@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.utils import timezone
@@ -14,6 +15,7 @@ from apps.meal_plans.models import MealSubscription
 from apps.orders.models import (
     DiningTable,
     KitchenTicket,
+    KitchenTicketItem,
     Order,
     OrderEdit,
     OrderItem,
@@ -28,6 +30,7 @@ from apps.orders.services import (
     change_status,
     collect_payment,
     create_order,
+    mark_dish,
     refund_order,
     send_kot,
 )
@@ -271,6 +274,7 @@ class KitchenTicketSerializer(serializers.ModelSerializer):
         )
 
     def get_lines(self, obj):
+        done = obj.stage in (KitchenTicket.Stage.READY, KitchenTicket.Stage.COMPLETED)
         return [
             {
                 "id": str(l.id),
@@ -278,7 +282,7 @@ class KitchenTicketSerializer(serializers.ModelSerializer):
                 "qty": l.quantity,
                 "station": l.station,
                 "instructions": l.instructions,
-                "stage": l.stage,
+                "stage": KitchenTicketItem.Stage.READY if done else l.stage,
             }
             for l in obj.lines.all()
         ]
@@ -451,8 +455,29 @@ class KitchenViewSet(TenantModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         if self.action == "list":
-            qs = qs.exclude(order__status=Order.Status.CANCELLED)
+            # The screen reloads at every change, so tickets finished on earlier days stay out of it.
+            yesterday = timezone.now() - timedelta(hours=24)
+            qs = qs.exclude(order__status=Order.Status.CANCELLED).exclude(
+                stage=KitchenTicket.Stage.COMPLETED, updated_at__lt=yesterday
+            )
         return qs
+
+    @action(
+        detail=True, methods=["patch"], url_path="items/(?P<line>[0-9a-f-]{36})", permission_action="Edit"
+    )
+    def mark_item(self, request, pk=None, line=None):
+        """Mark one dish ready, or take the mark back, without touching the others."""
+        ready = request.data.get("ready")
+        if not isinstance(ready, bool):
+            raise serializers.ValidationError({"ready": "Send true or false"})
+        ticket = self.get_object()
+        before = ticket.get_stage_display()
+        dish = mark_dish(ticket, line, ready)
+        payload = {"dish": dish.name}
+        if before != ticket.get_stage_display():
+            payload["stage"] = [before, ticket.get_stage_display()]
+        log_action(request, "kitchen.dish_ready" if ready else "kitchen.dish_not_ready", ticket.order, payload)
+        return Response(KitchenTicketSerializer(ticket).data)
 
     def partial_update(self, request, *args, **kwargs):
         ticket = self.get_object()

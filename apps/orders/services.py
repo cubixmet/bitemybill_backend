@@ -312,8 +312,14 @@ def send_kot(order: Order, user=None):
         item.kitchen_status = "queued"
         item.save(update_fields=["kitchen_status"])
     consume_order_stock(order, user)
-    if order.status == Order.Status.PENDING:
-        order.status = Order.Status.CONFIRMED
+    after = {
+        Order.Status.PENDING: Order.Status.CONFIRMED,
+        # More dishes were ordered, so the order as a whole is not ready or served any more.
+        Order.Status.READY: Order.Status.PREPARING,
+        Order.Status.SERVED: Order.Status.PREPARING,
+    }.get(order.status)
+    if after:
+        order.status = after
         order.save(update_fields=["status", "updated_at"])
     payload = {"id": str(ticket.id), "order_id": str(order.id), "number": order.number}
     publish_on_commit(f"kitchen_{order.restaurant_id}", "kitchen.ticket", payload)
@@ -608,8 +614,10 @@ def change_status(order: Order, status: str, user=None):
         raise ValidationError({"detail": "This order is cancelled"})
     order.status = status
     order.save(update_fields=["status", "updated_at"])
-    if status == Order.Status.COMPLETED:
+    if status not in (Order.Status.PENDING, Order.Status.CONFIRMED):
+        # Cooking has started, even if nobody sent a ticket to the kitchen.
         consume_order_stock(order, user)
+    if status == Order.Status.COMPLETED:
         maybe_earn_loyalty(order)
         # Mark linked delivery job delivered when order completes
         from apps.delivery.models import DeliveryJob
@@ -629,28 +637,105 @@ _KITCHEN_CAN_UPDATE = (
 )
 
 
-@transaction.atomic
-def advance_ticket(ticket: KitchenTicket, stage: str):
-    if stage not in KitchenTicket.Stage.values:
-        raise ValidationError({"stage": "Invalid stage"})
-    order = ticket.order
-    _lock(order)
-    if order.status == Order.Status.CANCELLED:
-        raise ValidationError({"detail": "This order was cancelled. Do not prepare it."})
-    ticket.stage = stage
-    ticket.save(update_fields=["stage", "updated_at"])
-    status = {
-        KitchenTicket.Stage.PREPARING: Order.Status.PREPARING,
-        KitchenTicket.Stage.READY: Order.Status.READY,
-    }.get(stage)
-    if stage == KitchenTicket.Stage.COMPLETED and order.order_type == Order.Type.DINE_IN:
+def _follow_tickets(order: Order):
+    """Set the order's status from all its tickets. It is ready only when every dish is."""
+    Stage = KitchenTicket.Stage
+    stages = list(order.tickets.values_list("stage", flat=True))
+    if not stages or order.status not in _KITCHEN_CAN_UPDATE:
+        return
+    if all(stage == Stage.COMPLETED for stage in stages) and order.order_type == Order.Type.DINE_IN:
         status = Order.Status.SERVED
-    if status and order.status in _KITCHEN_CAN_UPDATE:
+    elif all(stage in (Stage.READY, Stage.COMPLETED) for stage in stages):
+        status = Order.Status.READY
+    elif any(stage != Stage.NEW for stage in stages):
+        status = Order.Status.PREPARING
+    else:
+        return
+    if status != order.status:
         order.status = status
         order.save(update_fields=["status", "updated_at"])
         tell_customer(order)
+
+
+def _follow_lines(ticket: KitchenTicket):
+    """Each bill line says whether the kitchen finished it. A combo is ready when all its parts are."""
+    waiting = KitchenTicketItem.objects.filter(ticket__order_id=ticket.order_id).exclude(stage=KitchenTicketItem.Stage.READY)
+    mine = OrderItem.objects.filter(kitchenticketitem__ticket=ticket)
+    still = mine.filter(pk__in=waiting.values("order_item_id")).values_list("pk", flat=True)
+    still = list(still)
+    OrderItem.objects.filter(pk__in=still).update(kitchen_status="queued")
+    done = [pk for pk in mine.values_list("pk", flat=True) if pk not in still]
+    OrderItem.objects.filter(pk__in=done).update(kitchen_status="ready")
+
+
+def _open_for_kitchen(ticket: KitchenTicket) -> Order:
+    order = ticket.order
+    _lock(order)
+    ticket.refresh_from_db(fields=["stage"])
+    if order.status == Order.Status.CANCELLED:
+        raise ValidationError({"detail": "This order was cancelled. Do not prepare it."})
+    return order
+
+
+def _ticket_moved(ticket: KitchenTicket, order: Order):
+    _follow_lines(ticket)
+    _follow_tickets(order)
+    getattr(ticket, "_prefetched_objects_cache", {}).clear()
     publish_on_commit(
-        f"kitchen_{ticket.restaurant_id}", "kitchen.updated", {"id": str(ticket.id), "stage": stage}
+        f"kitchen_{ticket.restaurant_id}", "kitchen.updated", {"id": str(ticket.id), "stage": ticket.stage}
     )
     _publish_order(order)
+
+
+@transaction.atomic
+def advance_ticket(ticket: KitchenTicket, stage: str):
+    """Move a whole ticket. Ready or completed finishes every dish on it."""
+    Stage = KitchenTicket.Stage
+    if stage not in Stage.values:
+        raise ValidationError({"stage": "Invalid stage"})
+    order = _open_for_kitchen(ticket)
+    was_done = ticket.stage in (Stage.READY, Stage.COMPLETED)
+    ticket.stage = stage
+    ticket.save(update_fields=["stage", "updated_at"])
+    if stage in (Stage.READY, Stage.COMPLETED):
+        ticket.lines.update(stage=KitchenTicketItem.Stage.READY)
+    elif was_done:
+        ticket.lines.update(stage=KitchenTicketItem.Stage.QUEUED)
+    _ticket_moved(ticket, order)
     return ticket
+
+
+def settle_ticket(ticket: KitchenTicket):
+    """Work out a ticket's stage from its dishes. The last one ready makes the ticket ready."""
+    Stage = KitchenTicket.Stage
+    stages = list(ticket.lines.values_list("stage", flat=True))
+    if ticket.stage == Stage.COMPLETED or not stages:
+        return
+    if all(stage == KitchenTicketItem.Stage.READY for stage in stages):
+        stage = Stage.READY
+    elif ticket.stage == Stage.READY or KitchenTicketItem.Stage.READY in stages:
+        stage = Stage.PREPARING
+    else:
+        return
+    if stage != ticket.stage:
+        ticket.stage = stage
+        ticket.save(update_fields=["stage", "updated_at"])
+
+
+@transaction.atomic
+def mark_dish(ticket: KitchenTicket, line_id, ready: bool) -> KitchenTicketItem:
+    """One dish is ready, or was marked by mistake. The other dishes stay as they are."""
+    order = _open_for_kitchen(ticket)
+    line = ticket.lines.filter(pk=line_id).first()
+    if line is None:
+        raise ValidationError({"detail": "This dish is no longer on the ticket"})
+    if ticket.stage == KitchenTicket.Stage.COMPLETED:
+        raise ValidationError({"detail": "This ticket is already completed"})
+    if ticket.stage == KitchenTicket.Stage.READY:
+        # Tickets made ready before dishes were marked one by one have no marks yet.
+        ticket.lines.update(stage=KitchenTicketItem.Stage.READY)
+    line.stage = KitchenTicketItem.Stage.READY if ready else KitchenTicketItem.Stage.QUEUED
+    line.save(update_fields=["stage", "updated_at"])
+    settle_ticket(ticket)
+    _ticket_moved(ticket, order)
+    return line

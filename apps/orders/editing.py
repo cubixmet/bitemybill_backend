@@ -23,7 +23,9 @@ from apps.orders.services import (
     add_line,
     compute_totals,
     finish_if_paid,
+    _follow_tickets,
     send_kot,
+    settle_ticket,
 )
 from apps.orders.stock import consume_order_stock, release_part
 from apps.printing import services as printing
@@ -173,8 +175,11 @@ def _tell_kitchen(order, stopped, edit, user):
         if not ticket.lines.exists():
             ticket.stage = KitchenTicket.Stage.COMPLETED
             ticket.save(update_fields=["stage", "updated_at"])
+        else:
+            settle_ticket(ticket)  # the dish taken off may have been the last one cooking
         printing.dishes_stopped(ticket, [row for row in stopped if row.ticket_id == pk], edit, user)
     if tickets:
+        _follow_tickets(order)
         publish_on_commit(f"kitchen_{order.restaurant_id}", "kitchen.updated", {"order_id": str(order.pk)})
 
 

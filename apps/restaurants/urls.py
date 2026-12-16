@@ -6,6 +6,7 @@ from apps.restaurants.storefront_admin_views import (
     StorefrontAPITokenRevokeView,
     StorefrontConfigView,
 )
+from apps.restaurants.tax_slabs import TaxSlabViewSet
 from apps.restaurants.views import (
     MembershipViewSet,
     ModuleToggleView,
@@ -16,6 +17,7 @@ from apps.restaurants.views import (
 )
 
 router = DefaultRouter()
+router.register("current/gst-slabs", TaxSlabViewSet, basename="gst-slabs")
 router.register("memberships", MembershipViewSet, basename="memberships")
 
 urlpatterns = [

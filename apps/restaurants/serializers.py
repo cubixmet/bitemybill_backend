@@ -36,6 +36,8 @@ class RestaurantSerializer(serializers.ModelSerializer):
     settings = SettingsSerializer(read_only=True)
     modules = serializers.SerializerMethodField()
     role = serializers.SerializerMethodField()
+    # The GST rates a dish can have. They are managed at current/gst-slabs/.
+    tax_slabs = serializers.SerializerMethodField()
     pwa_url = serializers.CharField(read_only=True)
     pwa_host = serializers.CharField(read_only=True)
 
@@ -70,6 +72,7 @@ class RestaurantSerializer(serializers.ModelSerializer):
             "settings",
             "modules",
             "role",
+            "tax_slabs",
         )
         read_only_fields = (
             "account_status",
@@ -80,6 +83,9 @@ class RestaurantSerializer(serializers.ModelSerializer):
             "pwa_url",
             "pwa_host",
         )
+
+    def get_tax_slabs(self, obj):
+        return [{"id": str(slab.pk), "name": slab.name, "rate": str(slab.rate)} for slab in obj.restaurants_taxslabs.all()]
 
     def get_modules(self, obj):
         cache = getattr(obj, "_prefetched_objects_cache", None)

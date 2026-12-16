@@ -49,6 +49,8 @@ from apps.inventory.suppliers import (
 )
 from apps.inventory.units import UnitBook
 from apps.inventory.waste_report import waste_report
+from apps.production.models import Recipe
+from apps.restaurants.models import Restaurant
 
 
 def _uuid(value):
@@ -133,7 +135,22 @@ class InventoryItemSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Each pack needs its own name")
         return rows
 
+    def _check_packs_in_use(self, rows):
+        """A recipe that counts in bags cannot take stock once "bag" is gone."""
+        kept = {row["code"].strip().lower() for row in rows}
+        for pack in self.instance.packs.all():
+            if pack.code.lower() in kept:
+                continue
+            recipe = Recipe.objects.filter(
+                ingredients__inventory_item=self.instance, ingredients__unit_code__iexact=pack.code
+            ).first()
+            user = recipe or self.instance.menu_items.filter(stock_unit__iexact=pack.code, deleted_at__isnull=True).first()
+            if user:
+                raise serializers.ValidationError({"packs": f"{user.name} uses {pack.code}. Change its unit first"})
+
     def validate(self, attrs):
+        if self.instance and "packs" in attrs:
+            self._check_packs_in_use(attrs["packs"])
         unit = attrs.get("unit") or self.instance.unit
         book = UnitBook()
         for row in attrs.get("packs", []):
@@ -414,8 +431,6 @@ class PurchaseSerializer(serializers.ModelSerializer):
         # Default credit purchase unless explicitly cash
         if "is_credit" not in validated:
             validated["is_credit"] = True
-        if not validated.get("number"):
-            validated["number"] = f"PO-{PurchaseOrder.objects.filter(restaurant=validated['restaurant']).count() + 1:04d}"
         po = PurchaseOrder.objects.create(**validated)
         if lines:
             self._sync_lines(po, lines)
@@ -505,6 +520,11 @@ class ItemViewSet(TenantModelViewSet):
             or instance.menu_items.filter(deleted_at__isnull=True).exists()
         ):
             raise serializers.ValidationError({"detail": "A recipe or dish still uses this item"})
+        coming = PurchaseItem.objects.filter(
+            item=instance, purchase__status__in=(PurchaseOrder.Status.DRAFT, PurchaseOrder.Status.ORDERED)
+        )
+        if coming.exists() or instance.stockreturn_set.filter(status=StockReturn.Status.OPEN).exists():
+            raise serializers.ValidationError({"detail": "A purchase or return of this item is still open"})
         instance.deleted_at = timezone.now()
         instance.save(update_fields=["deleted_at", "updated_at"])
 
@@ -769,10 +789,14 @@ class PurchaseViewSet(TenantModelViewSet):
     def perform_create(self, serializer):
         restaurant = self.request.restaurant
         number = serializer.validated_data.get("number") or ""
-        if not number:
-            count = PurchaseOrder.objects.filter(restaurant=restaurant).count() + 1
-            number = f"PO-{count:04d}"
-        serializer.save(restaurant=restaurant, created_by=self.request.user, number=number)
+        with transaction.atomic():
+            if not number:
+                # One more than the highest. Counting would repeat a number after a purchase is deleted.
+                Restaurant.objects.select_for_update(no_key=True).get(pk=restaurant.pk)
+                used = PurchaseOrder.objects.filter(restaurant=restaurant, number__regex=r"^PO-[0-9]{1,9}$")
+                highest = max((int(text[3:]) for text in used.values_list("number", flat=True)), default=0)
+                number = f"PO-{highest + 1:04d}"
+            serializer.save(restaurant=restaurant, created_by=self.request.user, number=number)
 
     def perform_destroy(self, instance):
         if instance.payments.exists() or instance.lines.filter(received_qty__gt=0).exists():

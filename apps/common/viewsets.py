@@ -1,3 +1,5 @@
+from django.core.exceptions import ValidationError as BadValue
+from django.db import transaction
 from django.db.models import Model, ProtectedError
 from rest_framework.exceptions import ValidationError
 from rest_framework.viewsets import ModelViewSet
@@ -52,9 +54,31 @@ class TenantModelViewSet(ActivityMixin, ModelViewSet):
             qs = qs.filter(deleted_at__isnull=True)
         return qs
 
-    def destroy(self, request, *args, **kwargs):
+    def _hold_row(self):
+        """Make an edit wait for whoever is changing this record, then read it fresh.
+
+        Saving writes every field. Without this, correcting a stock item's name while a sale goes
+        through would put the old quantity back, and editing a batch could let it be posted twice.
+        """
+        rows = self.queryset.model._base_manager.filter(pk=self.kwargs.get(self.lookup_url_kwarg or self.lookup_field))
+        if any(field.name == "restaurant" for field in rows.model._meta.fields):
+            rows = rows.filter(restaurant=getattr(self.request, "restaurant", None))
         try:
-            return super().destroy(request, *args, **kwargs)
+            rows.select_for_update(no_key=True).first()
+        except (BadValue, ValueError):
+            pass  # not a real id; get_object answers with 404
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        self._hold_row()
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        self._hold_row()
+        try:
+            with transaction.atomic():
+                return super().destroy(request, *args, **kwargs)
         except ProtectedError as exc:
             raise ValidationError({"detail": "This has other records linked to it, so it cannot be deleted"}) from exc
 

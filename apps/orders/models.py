@@ -260,10 +260,14 @@ class KitchenTicket(RestaurantOwnedModel):
 
 
 class KitchenTicketItem(TimeStampedModel):
+    class Stage(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        READY = "ready", "Ready"
+
     ticket = models.ForeignKey(KitchenTicket, on_delete=models.CASCADE, related_name="lines")
     order_item = models.ForeignKey(OrderItem, on_delete=models.CASCADE)
     name = models.CharField(max_length=160)
     quantity = models.DecimalField(max_digits=10, decimal_places=2)
     station = models.CharField(max_length=40, blank=True)
     instructions = models.CharField(max_length=255, blank=True)
-    stage = models.CharField(max_length=20, default="queued")
+    stage = models.CharField(max_length=20, choices=Stage.choices, default=Stage.QUEUED)

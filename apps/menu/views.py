@@ -9,6 +9,7 @@ from apps.common.viewsets import TenantModelViewSet
 from apps.inventory.units import UnitBook
 from apps.menu.costing import dish_cost, with_stock_links
 from apps.menu.models import ComboComponent, MenuCategory, MenuItem, MenuModifierGroup, MenuModifierOption
+from apps.restaurants.models import TaxSlab
 
 
 COMBO_FIELDS = ("is_combo", "combo_offer", "combo_off", "offer_from", "offer_until", "components")
@@ -202,6 +203,13 @@ class MenuItemSerializer(serializers.ModelSerializer):
             for part in parts:
                 ComboComponent.objects.create(combo=item, item=part["item"], quantity=part.get("quantity", 1))
         getattr(item, "_prefetched_objects_cache", {}).pop("components", None)
+
+    def validate_tax_rate(self, rate):
+        restaurant = self.context["request"].restaurant
+        unchanged = self.instance is not None and self.instance.tax_rate == rate
+        if rate is not None and not unchanged and not TaxSlab.objects.filter(restaurant=restaurant, rate=rate).exists():
+            raise serializers.ValidationError(f"There is no GST slab of {rate.normalize():f}%. Add it in Settings first")
+        return rate
 
     def validate_category_ids(self, cats):
         request = self.context.get("request")

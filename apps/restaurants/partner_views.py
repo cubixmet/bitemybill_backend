@@ -74,7 +74,9 @@ class PartnerOrdersView(PartnerAPIMixin, APIView):
     def post(self, request):
         r = request.restaurant
         data = dict(request.data)
-        data.pop("request_id", None)
+        # The restaurant's own steps set these. An order that starts "completed" would never take stock.
+        for name in ("request_id", "status", "number"):
+            data.pop(name, None)
         data.setdefault("channel", Order.Channel.PWA)
         data.setdefault("order_type", Order.Type.DELIVERY)
         order = create_order(restaurant=r, user=None, data=data)
