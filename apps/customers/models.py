@@ -45,6 +45,25 @@ class RestaurantCustomer(RestaurantOwnedModel):
         return bool(self.user_id) or self.source == self.Source.APP
 
 
+class CustomerMessage(RestaurantOwnedModel):
+    """Written on the Contact page of the customer app. Anybody can, so it never touches a customer's record."""
+
+    name = models.CharField(max_length=120)
+    phone = models.CharField(max_length=20)
+    email = models.EmailField(blank=True)
+    text = models.TextField(max_length=2000)
+    answered_at = models.DateTimeField(null=True, blank=True)
+    answered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Message from {self.name}"
+
+
 class CustomerAddress(TimeStampedModel):
     customer = models.ForeignKey(RestaurantCustomer, on_delete=models.CASCADE, related_name="addresses")
     label = models.CharField(max_length=40, default="Home")

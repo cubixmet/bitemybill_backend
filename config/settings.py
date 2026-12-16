@@ -173,6 +173,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": None,
     "DEFAULT_THROTTLE_RATES": {
         "login": "10/min",
+        "contact": "10/hour",
         "anon": "60/min",
     },
 }

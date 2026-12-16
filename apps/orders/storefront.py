@@ -9,12 +9,13 @@ from rest_framework import permissions, serializers, status
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
-from apps.common.audit import log_action
+from apps.common.audit import client_ip, log_action
 from apps.accounts.serializers import issue_tokens
 from apps.accounts.views import LoginThrottle
-from apps.customers.models import CustomerAddress, RestaurantCustomer
+from apps.customers.models import CustomerAddress, CustomerMessage, RestaurantCustomer
 from apps.loyalty import services as loyalty
 from apps.notifications.kinds import CUSTOMER
 from apps.notifications.models import Notification, PushDevice
@@ -361,6 +362,34 @@ class StorefrontRegisterView(StorefrontMixin, APIView):
             )
             _customer_for_user(restaurant, user, create=True)
         return Response(issue_tokens(user), status=status.HTTP_201_CREATED)
+
+
+class ContactThrottle(SimpleRateThrottle):
+    scope = "contact"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": f"{view.kwargs['slug']}-{client_ip(request)}"}
+
+
+class ContactSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomerMessage
+        fields = ("name", "phone", "email", "text")
+
+
+class StorefrontContactView(StorefrontMixin, APIView):
+    """A guest writes to the restaurant."""
+
+    throttle_classes = [ContactThrottle]
+
+    @transaction.atomic
+    def post(self, request, slug):
+        restaurant = self.restaurant()
+        ser = ContactSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        message = ser.save(restaurant=restaurant)
+        notify(restaurant, "customer_message", str(message), f"{message.phone}: {message.text[:200]}")
+        return Response({"id": str(message.pk)}, status=status.HTTP_201_CREATED)
 
 
 class StorefrontLoyaltyView(StorefrontMixin, APIView):

@@ -15,6 +15,9 @@ STAFF = {
     "new_order": Kind("New online orders", "orders", "/dashboard/online", "A customer ordered in your app"),
     "order_cancelled": Kind("Cancelled online orders", "orders", "/dashboard/orders", "A customer cancelled an order"),
     "bill_requested": Kind("Bill requests", "tables", "/dashboard/tables", "A table asked for the bill"),
+    "customer_message": Kind(
+        "Messages from customers", "customers", "/dashboard/customers?segment=enquiries", "Written on your Contact page"
+    ),
     "print_failed": Kind("Printing problems", "orders", "/dashboard/printers", "A ticket or bill did not print"),
     "stock_low": Kind("Low stock", "inventory", "/dashboard/inventory/items", "An item reached its minimum"),
     "stock_short": Kind("Stock below zero", "inventory", "/dashboard/inventory/items", "More was sold than was on record"),

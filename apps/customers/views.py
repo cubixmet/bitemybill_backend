@@ -20,7 +20,7 @@ from apps.customers.credit import (
     undo_receipt,
     with_outstanding,
 )
-from apps.customers.models import CustomerAddress, CustomerReceipt, CustomerStatement, RestaurantCustomer
+from apps.customers.models import CustomerAddress, CustomerMessage, CustomerReceipt, CustomerStatement, RestaurantCustomer
 from apps.orders.models import Order
 
 
@@ -134,6 +134,34 @@ class StatementSerializer(serializers.ModelSerializer):
 
     def to_representation(self, obj):
         return {**super().to_representation(obj), **statement_status(obj)}
+
+
+class CustomerMessageSerializer(serializers.ModelSerializer):
+    answered = serializers.BooleanField(write_only=True)
+    answered_by_name = serializers.CharField(source="answered_by.name", read_only=True, default="")
+
+    class Meta:
+        model = CustomerMessage
+        fields = ("id", "name", "phone", "email", "text", "created_at", "answered", "answered_at", "answered_by_name")
+        read_only_fields = ("name", "phone", "email", "text", "answered_at")
+
+    def update(self, message, validated):
+        if "answered" in validated and validated["answered"] != bool(message.answered_at):
+            done = validated["answered"]
+            message.answered_at = timezone.now() if done else None
+            message.answered_by = self.context["request"].user if done else None
+            message.save(update_fields=["answered_at", "answered_by", "updated_at"])
+        return message
+
+
+class CustomerMessageViewSet(TenantModelViewSet):
+    """What guests wrote on the Contact page. Staff mark a message answered, and never change its words."""
+
+    permission_classes = [HasRestaurantPermission]
+    permission_scope = "customers"
+    http_method_names = ["get", "patch", "delete", "head", "options"]
+    queryset = CustomerMessage.objects.select_related("answered_by")
+    serializer_class = CustomerMessageSerializer
 
 
 class CustomerViewSet(TenantModelViewSet):
