@@ -135,22 +135,25 @@ the text of messages.
 
 ## Built so far
 
-Built and tested on 25 December 2026 against a stand-in for Meta. Not on the live server, and never tried with Meta itself.
+Built and tested on 25 December 2026 against a stand-in for Meta. On the live server since
+25 December 2026, switched off until the secrets are added. Never tried with Meta itself.
 
 - `apps/whatsapp`: `Connection` and `WebhookEvent`, encryption, sign-up, checks, webhook, and a sweep every 5 minutes.
 - Staff web: **WhatsApp** page in the menu. Until the three secrets are on the server it says "not available yet".
+- **Only chosen restaurants can connect.** `WHATSAPP_RESTAURANTS` in `.env` lists their address names (slugs), or `all`.
+  Empty means nobody. A restaurant taken off the list keeps its number, and can still check or disconnect it.
 - **Numbers in the WhatsApp Business app are refused for now.** Meta wants their chats and contacts copied within 24 hours,
   or the restaurant is cut off. That copy is not built, so the choice is switched off in Meta's window too.
 - Messages from guests are **not kept** yet: only the time of the last one. The raw event is emptied once it is handled.
 - "Connected" also means that Meta's own health check lets the number send.
 - Restaurants that already exist keep their roles, so an owner must tick WhatsApp for a manager. New ones have it.
 
-To put it live:
+To switch it on:
 
 1. `.env`: `python manage.py make_whatsapp_keys` for two values, and the app secret typed in by Cubixmet. Keep a copy of
    `WHATSAPP_TOKEN_KEY` outside the server: a database backup is useless without it, and the key must not lie beside it.
-2. nginx: allow 4 MB bodies for `/api/v1/webhooks/whatsapp/`. Keep the address with its query out of long-lived logs.
-3. Migrations for `whatsapp` and `restaurants`, then restart the API, worker and beat.
+2. `WHATSAPP_RESTAURANTS`: start with our own test restaurant only.
+3. Restart the API, worker and beat. nginx already allows 25 MB, and the migrations have run.
 4. In Meta's app: that address, the verify token, and the fields `messages` and `account_update`.
 
 ## Order of work

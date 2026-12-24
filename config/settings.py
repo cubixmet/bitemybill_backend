@@ -234,6 +234,8 @@ WHATSAPP_CONFIG_ID = env("WHATSAPP_CONFIG_ID", "1222136317141803")
 WHATSAPP_APP_SECRET = env("WHATSAPP_APP_SECRET", "")
 WHATSAPP_VERIFY_TOKEN = env("WHATSAPP_VERIFY_TOKEN", "")
 WHATSAPP_TOKEN_KEY = env("WHATSAPP_TOKEN_KEY", "")
+# Who may connect: the address names (slugs) of restaurants, comma-separated, or "all". Empty: nobody.
+WHATSAPP_RESTAURANTS = {s.strip().lower() for s in env("WHATSAPP_RESTAURANTS", "").split(",") if s.strip()}
 WHATSAPP_GRAPH_URL = env("WHATSAPP_GRAPH_URL", "https://graph.facebook.com")
 WHATSAPP_GRAPH_VERSION = env("WHATSAPP_GRAPH_VERSION", "v27.0")
 

@@ -29,6 +29,16 @@ def is_ready() -> bool:
     return bool(given) and crypt.key_works()
 
 
+def is_open_to(restaurant) -> bool:
+    """Whether this restaurant may use WhatsApp. One that is connected can always check or leave."""
+    if not is_ready():
+        return False
+    chosen = settings.WHATSAPP_RESTAURANTS
+    if "all" in chosen or restaurant.slug.lower() in chosen:
+        return True
+    return Connection.objects.filter(restaurant=restaurant).exclude(token="").exists()
+
+
 def begin(restaurant, user):
     """A value for one sign-up. It ties what comes back from Meta's window to this person and restaurant."""
     conn, _ = Connection.objects.get_or_create(restaurant=restaurant)

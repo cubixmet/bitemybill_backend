@@ -94,6 +94,7 @@ def meta(settings):
     settings.WHATSAPP_APP_ID, settings.WHATSAPP_APP_SECRET = APP, SECRET
     settings.WHATSAPP_VERIFY_TOKEN, settings.WHATSAPP_TOKEN_KEY = "verify-me", OLD_KEY
     settings.WHATSAPP_GRAPH_URL = "https://graph.facebook.com"
+    settings.WHATSAPP_RESTAURANTS = {"all"}
     fake = Meta()
     with patch("apps.whatsapp.graph.requests.request", fake.request), patch("apps.whatsapp.tasks.handle_event.apply_async"):
         yield fake
@@ -334,6 +335,30 @@ def test_an_owner_cannot_reach_another_restaurants_number(one, two):
 def test_without_a_key_on_the_server_nobody_can_start(one, settings, name):
     setattr(settings, name, "")
     assert one.api.get(WA).data["ready"] is False
+    _send(one, "start", expect=400)
+
+
+def test_only_chosen_restaurants_can_connect(one, two, settings, meta):
+    settings.WHATSAPP_RESTAURANTS = set()
+    for shop in (one, two):
+        assert shop.api.get(WA).data["ready"] is False
+        _send(shop, "start", expect=400)
+
+    settings.WHATSAPP_RESTAURANTS = {one.restaurant.slug}
+    assert (one.api.get(WA).data["ready"], two.api.get(WA).data["ready"]) == (True, False)
+    _send(two, "start", expect=400)
+    _send(two, "connect", {"attempt": str(uuid4()), "code": "code-901"}, 400)
+    assert not meta.calls and not Connection.objects.filter(restaurant=two.restaurant).exists()
+    _connect(one)
+
+
+def test_a_connected_restaurant_that_is_no_longer_chosen_can_check_and_leave(one, settings):
+    _connect(one)
+    settings.WHATSAPP_RESTAURANTS = set()
+    assert one.api.get(WA).data["ready"] is True
+    assert _send(one, "check")["status"] == "connected"
+    assert one.api.delete(WA).data["ready"] is False
+    assert _row(one).token == ""
     _send(one, "start", expect=400)
 
 

@@ -30,7 +30,7 @@ class WhatsappAPI(APIView):
             return
         if not is_owner(request):
             raise PermissionDenied("Only an owner can connect or disconnect WhatsApp")
-        if not services.is_ready():
+        if not services.is_open_to(request.restaurant):
             raise ValidationError({"detail": "WhatsApp is not available yet"})
 
     def handle_exception(self, exc):
@@ -46,7 +46,7 @@ class WhatsappAPI(APIView):
         by = conn.connected_by
         return Response(
             {
-                "ready": services.is_ready(),
+                "ready": services.is_open_to(self.request.restaurant),
                 "can_connect": is_owner(self.request),
                 "status": conn.status,
                 "problem": conn.problem,
