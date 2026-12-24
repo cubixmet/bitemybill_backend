@@ -17,6 +17,7 @@ from apps.orders.storefront import (
     StorefrontRegisterView,
     StorefrontTablesView,
 )
+from apps.restaurants.wifi import GuestContactView, GuestCoverView, GuestNoticeView, GuestVisitView, GuestWifiView
 
 urlpatterns = [
     path("<slug:slug>/", StorefrontHomeView.as_view()),
@@ -35,4 +36,9 @@ urlpatterns = [
     path("<slug:slug>/loyalty/", StorefrontLoyaltyView.as_view()),
     path("<slug:slug>/loyalty/me/", StorefrontLoyaltyMeView.as_view()),
     path("<slug:slug>/loyalty/redeem/", StorefrontLoyaltyRedeemView.as_view()),
+    path("<slug:slug>/wifi/", GuestWifiView.as_view()),
+    path("<slug:slug>/wifi/cover/", GuestCoverView.as_view()),
+    path("<slug:slug>/wifi/notice/", GuestNoticeView.as_view()),
+    path("<slug:slug>/wifi/visits/", GuestVisitView.as_view()),
+    path("<slug:slug>/wifi/contact/", GuestContactView.as_view()),
 ]

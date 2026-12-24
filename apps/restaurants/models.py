@@ -137,6 +137,49 @@ class BillBanner(TimeStampedModel):
     height = models.PositiveSmallIntegerField()
 
 
+class WifiPortal(TimeStampedModel):
+    """The page a guest sees after joining the restaurant's Wi-Fi."""
+
+    restaurant = models.OneToOneField(Restaurant, on_delete=models.CASCADE, related_name="wifi_portal")
+    is_enabled = models.BooleanField(default=False)
+    headline = models.CharField(max_length=80, blank=True, default="")
+    message = models.CharField(max_length=300, blank=True, default="")
+    offer_title = models.CharField(max_length=80, blank=True, default="")
+    offer_text = models.CharField(max_length=200, blank=True, default="")
+    color = models.CharField(max_length=7, blank=True, default="")  # like #1f5138
+    show_combos = models.BooleanField(default=True)
+    ask_contact = models.BooleanField(default=False)
+    cover = models.BinaryField(null=True, blank=True)  # a JPEG
+    router = models.CharField(max_length=20, default="none")  # a code from wifi_routers.ROUTERS
+    router_address = models.CharField(max_length=120, blank=True, default="")  # its hotspot page, inside the restaurant
+
+
+class WifiPortalDay(RestaurantOwnedModel):
+    """How often the page was used on one day. Only numbers, nothing about a guest or a device."""
+
+    day = models.DateField()
+    opened = models.PositiveIntegerField(default=0)
+    connected = models.PositiveIntegerField(default=0)
+    menu = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        unique_together = ("restaurant", "day")
+        ordering = ["day"]
+
+
+class WifiGuest(RestaurantOwnedModel):
+    """Asked for offers on the Wi-Fi page. Anybody can type any number there, so it never touches a customer's record."""
+
+    name = models.CharField(max_length=120)
+    phone = models.CharField(max_length=20)
+    agreed_to = models.CharField(max_length=300)  # the words the guest said yes to
+    agreed_at = models.DateTimeField()
+
+    class Meta:
+        unique_together = ("restaurant", "phone")
+        ordering = ["-agreed_at"]
+
+
 class TaxSlab(RestaurantOwnedModel):
     """One GST rate a restaurant charges.
 
