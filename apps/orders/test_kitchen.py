@@ -10,7 +10,7 @@ from apps.inventory.test_stock_flow import _client, _order, _shop, _stock
 from apps.menu.models import MenuItem
 from apps.orders.editing import edit_bill
 from apps.orders.models import KitchenTicket, Order
-from apps.orders.services import add_line, advance_ticket, cancel_order, compute_totals, send_kot
+from apps.orders.services import Priced, add_line, advance_ticket, cancel_order, compute_totals, send_kot
 from apps.restaurants.models import RestaurantMembership, Role
 
 pytestmark = pytest.mark.django_db
@@ -58,7 +58,7 @@ def test_order_waits_for_every_ticket(shop):
     first = send_kot(order, shop.owner)
     _mark(shop, first, "Meals")
     assert _state(order, first)[0] == "ready"
-    add_line(order, shop.tea, [], {}, D("1"), shop.tea.price)
+    add_line(order, Priced(shop.tea, shop.tea.price), {}, D("1"))
     compute_totals(order)
     second = send_kot(order, shop.owner)
     assert _state(order, second)[0] == "preparing", "another dish was ordered"

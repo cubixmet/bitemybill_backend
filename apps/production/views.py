@@ -6,13 +6,14 @@ from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from apps.accounting.forms import read_request_id
 from apps.common.audit import log_action
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
 from apps.inventory.units import UnitBook
 from apps.menu.models import MenuItem
 from apps.production.models import ProductionBatch, Recipe, RecipeIngredient
-from apps.production.services import complete_batch, record_balance_waste
+from apps.production.services import finish_batch, report_balance_waste
 
 MAX_STEPS, MAX_STEP_LENGTH = 60, 1000
 
@@ -401,10 +402,10 @@ class BatchViewSet(TenantModelViewSet):
     def complete(self, request, pk=None):
         batch = self.get_object()
         try:
-            complete_batch(
+            finish_batch(
                 batch,
                 actual=request.data.get("actual_qty"),
-                wastage=request.data.get("wastage_qty"),
+                leftover=request.data.get("wastage_qty"),
                 user=request.user,
             )
         except ValueError as exc:
@@ -414,19 +415,20 @@ class BatchViewSet(TenantModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="balance-waste")
     def balance_waste(self, request, pk=None):
-        """Write off leftover / unsold finished food after service."""
+        """Report leftover / unsold finished food after service. It leaves stock when someone approves it."""
         batch = self.get_object()
         qty = request.data.get("quantity")
         if qty is None:
             qty = request.data.get("wastage_qty")
         try:
-            record_balance_waste(
+            report_balance_waste(
                 batch,
                 quantity=qty,
                 user=request.user,
                 note=request.data.get("note") or "",
+                request_id=read_request_id(request),
             )
         except (TypeError, ValueError) as exc:
             return Response({"detail": str(exc)}, status=400)
-        log_action(request, "production.balance_waste", batch)
+        log_action(request, "production.balance_waste_reported", batch)
         return Response(BatchSerializer(batch).data)

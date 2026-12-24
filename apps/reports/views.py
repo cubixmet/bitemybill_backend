@@ -19,6 +19,7 @@ from apps.menu.models import MenuCategory, MenuItem
 from apps.orders.models import DiningTable, KitchenTicket, Order, OrderItem
 from apps.production.models import ProductionBatch
 from apps.reports import operations
+from apps.reports.combos import combo_report
 from apps.reports.dish_profit import dish_profit
 from apps.reports.food_cost import cost_history, food_cost_report, limits
 from apps.reports.profit import profit_report
@@ -155,6 +156,11 @@ class DishProfitReport(_PeriodReport):
         combos = request.query_params.get("combos") == "1"
         rows = dish_profit(request.restaurant, date_from=start, date_to=end, combos_only=combos)
         return {"from": start, "to": end, "rows": rows}
+
+
+class ComboReport(_PeriodReport):
+    def report(self, request, start, end, by):
+        return combo_report(request.restaurant, start=start, end=end, by=by)
 
 
 class SalesReport(_PeriodReport):

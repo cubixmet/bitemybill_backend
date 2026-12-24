@@ -26,7 +26,7 @@ def _may_approve(request):
 
 class DishSerializer(serializers.ModelSerializer):
     name = serializers.CharField(source="menu_item.name", read_only=True)
-    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"), default=1)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=3, min_value=Decimal("0.001"), default=1)
 
     class Meta:
         model = MealPlanDish
@@ -202,7 +202,7 @@ class CloseForm(serializers.Serializer):
 
 class ServeDish(serializers.Serializer):
     menu_item = serializers.PrimaryKeyRelatedField(queryset=MenuItem.objects.filter(deleted_at__isnull=True))
-    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"), default=1)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=3, min_value=Decimal("0.001"), default=1)
 
 
 class ServeForm(serializers.Serializer):

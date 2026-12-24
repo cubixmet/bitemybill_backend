@@ -5,6 +5,9 @@ from html import escape
 
 from django.utils import timezone
 
+from apps.orders.tax import line_amount
+from apps.restaurants.models import BillBanner
+
 ZERO = Decimal("0")
 
 
@@ -55,9 +58,12 @@ def kitchen_ticket(ticket, lines, *, copy_number=1, cancelled=False, large=False
         rows += [text("CANCELLED", align="center", size=2, bold=True), text("Do not prepare this", align="center", bold=True)]
     elif copy_number > 1:
         rows.append(text(f"REPRINT {copy_number} · may be cooked already", align="center", bold=True))
+    # The number is read from across the kitchen, so it is the largest thing on the paper.
+    size = max(min(3.6, 26 / max(len(order.number), 1)), 1.8)
     rows += [
-        text(_where(order), align="center", size=2, bold=True),
-        pair(order.number, moment(ticket.created_at)),
+        text(order.number, align="center", size=round(size, 2), bold=True),
+        text(_where(order), align="center", size=1.6, bold=True),
+        text(moment(ticket.created_at), align="center"),
     ]
     if order.customer_name:
         rows.append(text(order.customer_name))
@@ -72,6 +78,37 @@ def kitchen_ticket(ticket, lines, *, copy_number=1, cancelled=False, large=False
     if stations:
         rows += [RULE, text(", ".join(stations), align="center")]
     return {"title": f"KOT {order.number}", "rows": rows}
+
+
+def with_picture(document, restaurant) -> dict:
+    """The banner is kept once for the shop, not in every print, so it is put in as the paper goes out."""
+    if not any(row["t"] == "banner" for row in document["rows"]):
+        return document
+    banner = BillBanner.objects.filter(restaurant=restaurant).first()
+    rows = []
+    for row in document["rows"]:
+        if row["t"] != "banner":
+            rows.append(row)
+        elif banner:
+            rows.append({"t": "image", "src": banner.image, "width": banner.width, "height": banner.height})
+    return {**document, "rows": rows}
+
+
+def _banner(restaurant, settings) -> list:
+    rows = [{"t": "banner"}] if BillBanner.objects.filter(restaurant=restaurant).exists() else []
+    words = settings.bill_banner_text.strip() if settings else ""
+    return rows + ([text(words, align="center", size=1.2, bold=True)] if words else [])
+
+
+def _combo_rows(item) -> list:
+    """What is inside a combo, and what it saves. Bills from before prices were kept leave the saving out."""
+    rows = [text(f"   • {number(Decimal(part['quantity']) * item.quantity)} × {part['name']}", size=0.9) for part in item.components]
+    if all("price" in part for part in item.components):
+        apart = sum((Decimal(part["price"]) * Decimal(part["quantity"]) for part in item.components), ZERO) * item.quantity
+        saved = apart - item.unit_price * item.quantity
+        if saved > 0:
+            rows.append(text(f"   Separately ₹{money(apart)}, you save ₹{money(saved)}", size=0.9))
+    return rows
 
 
 def _tax_rows(order) -> list:
@@ -99,30 +136,36 @@ def bill(order, *, copy_number=1) -> dict:
     restaurant = order.restaurant
     settings = getattr(restaurant, "settings", None)
     with_gst = bool(order.tax and settings and settings.gstin)
-    rows = _shop(restaurant)
+    rows = _banner(restaurant, settings) + _shop(restaurant)
     heading = "Cancelled bill" if order.status == order.Status.CANCELLED else "Tax invoice" if with_gst else "Bill"
     rows.append(text(heading, align="center", bold=True))
     if copy_number > 1:
         rows.append(text(f"Duplicate copy {copy_number}", align="center"))
-    rows += [RULE, pair(order.number, moment(order.placed_at)), pair(_where(order), "")]
+    rows += [RULE, text(order.number, size=1.8, bold=True), pair(_where(order), moment(order.placed_at))]
     if order.customer_name:
-        rows.append(pair(order.customer_name, order.customer_phone))
+        rows.append(text(f"Customer: {order.customer_name}"))
+    if order.customer_phone:
+        rows.append(text(f"Phone: {order.customer_phone}"))
     if order.delivery_address:
         rows.append(text(order.delivery_address))
     rows += [RULE, {"t": "item", "name": "Item", "qty": "Qty", "rate": "Rate", "amount": "Amount", "bold": True}]
     for item in order.items.all():
         extras = list(item.modifiers.all())
         each = item.unit_price + sum((extra.price for extra in extras), ZERO)
+        if item.components:
+            rows.append(text(f"COMBO: {item.name}", size=1.15, bold=True))
         rows.append(
             {
                 "t": "item",
-                "name": item.name,
+                "name": "   Combo includes:" if item.components else item.name,
                 "qty": number(item.quantity),
                 "rate": money(each),
-                "amount": money(each * item.quantity),
+                "amount": money(line_amount(item)),
             }
         )
-        rows += [text(f"   + {extra.name}", size=0.9) for extra in extras]
+        if item.components:
+            rows += _combo_rows(item)
+        rows += [text(f"   + {extra.name}" + (f" ₹{money(extra.price)}" if extra.price else ""), size=0.9) for extra in extras]
     rows += [RULE, pair("Subtotal", money(order.subtotal))]
     if order.discount:
         rows.append(pair("Discount", f"-{money(order.discount)}"))
@@ -219,6 +262,8 @@ def as_html(document: dict, paper: str) -> str:
         elif row["t"] == "item":
             cells = "".join(f"<span>{escape(row[name])}</span>" for name in ("name", "qty", "rate", "amount"))
             parts.append(f'<div class="item" style="{style}">{cells}</div>')
+        elif row["t"] == "image":
+            parts.append(f'<img class="banner" alt="" src="{escape(row["src"])}">')
         elif row["t"] == "rule":
             parts.append("<hr>")
         else:
@@ -235,6 +280,7 @@ def page_css(paper: str) -> str:
   body {{ margin: 0; color: #000; background: #fff; font: {sizes[paper]}/1.4 {_FONT}; }}
   main {{ width: {_WIDTH[paper]}; margin: 0 auto; padding: {"2mm 0 6mm" if narrow else "0"}; }}
   p {{ margin: 0; overflow-wrap: anywhere; }} hr {{ border: 0; border-top: 1px dashed #000; margin: 4px 0; }}
+  .banner {{ display: block; max-width: 100%; margin: 0 auto 4px; }}
   .pair {{ display: flex; justify-content: space-between; gap: 8px; }} .pair span:last-child {{ text-align: right; }}
   .item {{ display: grid; grid-template-columns: {columns}; gap: 4px; }}
   .item span:not(:first-child) {{ text-align: right; }}

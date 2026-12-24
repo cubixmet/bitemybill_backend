@@ -176,10 +176,49 @@ def complete_batch(batch: ProductionBatch, *, actual=None, wastage=None, user=No
 
 
 @transaction.atomic
+def finish_batch(batch: ProductionBatch, *, actual=None, leftover=None, user=None):
+    """Complete a batch from the kitchen's form. What is typed as left over waits for approval, like other waste."""
+    done = batch.posted
+    leftover = _amount(batch.wastage_qty if leftover in (None, "") else leftover, "what was left over")
+    complete_batch(batch, actual=actual, wastage=0, user=user)
+    if leftover and not done:
+        report_balance_waste(batch, quantity=min(leftover, batch.actual_qty or batch.planned_qty), user=user)
+    return batch
+
+
+def report_balance_waste(batch: ProductionBatch, *, quantity, user=None, note="", request_id=None):
+    """Leftover food that staff report. It becomes wastage when someone approves it."""
+    from apps.inventory.waste import report_waste
+
+    qty = _amount(quantity, "what was left over")
+    if batch.status != ProductionBatch.Status.COMPLETED:
+        raise ValueError("Complete the batch before recording leftover balance wastage")
+    output = ensure_output_item(batch.recipe)
+    if not output:
+        raise ValueError("No finished-goods inventory item available for balance wastage")
+    wanted = UnitBook().convert_yield(qty, batch.recipe.yield_unit, output)
+    if wanted > output.quantity:
+        raise ValueError(f"Only {output.quantity.normalize():f} {output.unit.code} of {output.name} is left in stock")
+    return report_waste(
+        restaurant=batch.restaurant,
+        item=output,
+        quantity=qty,
+        unit_code=(batch.recipe.yield_unit or output.unit.code)[:16],
+        stock_quantity=wanted,
+        waste_kind=InventoryLedger.WasteKind.LOSS,
+        waste_reason=InventoryLedger.WasteReason.LEFTOVER,
+        user=user,
+        note=str(note)[:255],
+        batch=batch,
+        request_id=request_id,
+    )
+
+
+@transaction.atomic
 def record_balance_waste(batch: ProductionBatch, *, quantity: Decimal, user=None, note=""):
     """
     After service: leftover finished food still on hand becomes wastage.
-    Deducts from recipe output inventory and accumulates on batch.wastage_qty.
+    Deducts from recipe output inventory and accumulates on batch.wastage_qty. Returns the stock movement.
     """
     qty = _amount(quantity, "what was left over")
     if qty <= 0:
@@ -210,4 +249,4 @@ def record_balance_waste(batch: ProductionBatch, *, quantity: Decimal, user=None
         batch.note = (batch.note + " · " if batch.note else "") + note
     batch.save(update_fields=["wastage_qty", "note", "updated_at"])
     books.post("batch", batch, user)
-    return batch
+    return entry

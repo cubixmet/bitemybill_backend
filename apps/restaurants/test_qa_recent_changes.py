@@ -170,7 +170,10 @@ def test_qa_balance_leftover_wastage(qa_ctx):
         format="json",
     )
     assert res.status_code == 200
-    assert Decimal(str(res.data["wastage_qty"])) == Decimal("1.75")
+    waiting = qa_ctx["owner_c"].get("/api/v1/inventory/waste-entries/?status=pending").data
+    assert qa_ctx["owner_c"].post(f"/api/v1/inventory/waste-entries/{waiting[0]['id']}/approve/").status_code == 200
+    batch.refresh_from_db()
+    assert batch.wastage_qty == Decimal("1.75")
 
 
 def test_qa_credit_purchase_settlement_and_cost_history(qa_ctx):

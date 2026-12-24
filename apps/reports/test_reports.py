@@ -41,7 +41,8 @@ def _busy_day(s):
     later = _order(s)
     _post(s, f"/orders/{later.id}/collect_payment/", {"on_credit": True, "customer": str(s.customer.id)})
     _serve(s, _start(s))
-    _post(s, f"/inventory/items/{s.rice.id}/waste/", {"quantity": "1", "reason": "spoiled"})
+    waste = _post(s, f"/inventory/items/{s.rice.id}/waste/", {"quantity": "1", "reason": "spoiled"})
+    _post(s, f"/inventory/waste-entries/{waste['id']}/approve/")
 
 
 def test_sales_and_profit_reports_agree_with_the_books(shop):

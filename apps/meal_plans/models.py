@@ -47,7 +47,7 @@ class MealPlanDish(TimeStampedModel):
 
     plan = models.ForeignKey(MealPlan, on_delete=models.CASCADE, related_name="dishes")
     menu_item = models.ForeignKey("menu.MenuItem", on_delete=models.CASCADE, related_name="+")
-    quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
+    quantity = models.DecimalField(max_digits=10, decimal_places=3, default=1)
 
     class Meta:
         ordering = ["created_at"]

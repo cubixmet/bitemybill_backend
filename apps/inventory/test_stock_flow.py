@@ -470,10 +470,20 @@ def _waste(shop, item, quantity, **extra):
     return shop.api.post(f"/api/v1/inventory/items/{item.id}/waste/", body, format="json")
 
 
+def _approve(shop, entry=None):
+    """Approve one entry, or all that wait. The owner may approve their own."""
+    waiting = [entry] if entry else [row["id"] for row in shop.api.get("/api/v1/inventory/waste-entries/?status=pending").data]
+    for pk in waiting:
+        res = shop.api.post(f"/api/v1/inventory/waste-entries/{pk}/approve/")
+        assert res.status_code == 200, res.data
+
+
 def test_wastage_sent_twice_is_counted_once(shop):
     request_id = str(uuid.uuid4())
     first, again = (_waste(shop, shop.rice, "500", unit_code="g", request_id=request_id) for _ in range(2))
     assert first.data["id"] == again.data["id"]
+    assert _stock(shop.rice) == D("10"), "nothing leaves before it is approved"
+    _approve(shop)
     assert _stock(shop.rice) == D("9.5")
 
 
@@ -484,6 +494,7 @@ def test_wastage_report(shop):
         assert _waste(shop, shop.rice, "1", occurred_on=day, responsible="Anu").status_code == 201
     unpriced = _item(shop, "Herbs", "g", "100", "0")
     _waste(shop, unpriced, "10")
+    _approve(shop)
     report = _waste_report(shop)
     assert (D(str(report["total_value"])), report["entries"]) == (D("180.00"), 4)
     assert [row["name"] for row in report["frequent"]] == ["Rice"]
@@ -617,6 +628,7 @@ def test_leftovers_written_off_match_the_stock(shop):
     assert shop.api.post(f"{url}complete/", {"actual_qty": 10}, format="json").status_code == 200
     assert shop.api.post(f"{url}balance-waste/", {"quantity": "12"}, format="json").status_code == 400
     assert shop.api.post(f"{url}balance-waste/", {"quantity": "4"}, format="json").status_code == 200
+    _approve(shop)
     batch.refresh_from_db()
     recipe.refresh_from_db()
     assert (batch.wastage_qty, _stock(recipe.output_item)) == (D("4"), D("6"))

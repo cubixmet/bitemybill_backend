@@ -97,7 +97,12 @@ function layout(draw) {
   for (const row of DATA.rows) {
     const size = row.size || 1, height = Math.round(BASE * size * 1.35);
     ctx.font = font(size, row.bold);
-    if (row.t === "rule") {
+    if (row.t === "image") {
+      // Never larger than it is, and never wider than the paper.
+      const scale = Math.min(1, W / row.width), w = Math.round(row.width * scale), h = Math.round(row.height * scale);
+      if (draw) picture(row.src, Math.round((W - w) / 2), y, w, h);
+      y += h + 8;
+    } else if (row.t === "rule") {
       if (draw) for (let x = 0; x < W; x += 10) ctx.fillRect(x, y + 8, 6, 2);
       y += 18;
     } else if (row.t === "gap") {
@@ -128,6 +133,31 @@ function layout(draw) {
   return y + 4;
 }
 
+// A thermal printer has no grey. Spreading the error keeps photos and shaded logos readable.
+function picture(src, x, y, w, h) {
+  ctx.drawImage(pictures[src], x, y, w, h);
+  const area = ctx.getImageData(x, y, w, h), d = area.data, grey = new Float32Array(w * h);
+  for (let i = 0; i < grey.length; i++) grey[i] = d[i * 4];
+  for (let i = 0; i < grey.length; i++) {
+    const black = grey[i] < 128, off = grey[i] - (black ? 0 : 255), col = i % w;
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = black ? 0 : 255;
+    if (col + 1 < w) grey[i + 1] += (off * 7) / 16;
+    if (col) grey[i + w - 1] += (off * 3) / 16;
+    grey[i + w] += (off * 5) / 16;
+    if (col + 1 < w) grey[i + w + 1] += off / 16;
+  }
+  ctx.putImageData(area, x, y);
+}
+
+const pictures = {};
+for (const row of DATA.rows) {
+  if (row.t !== "image") continue;
+  pictures[row.src] = document.body.appendChild(new Image());
+  pictures[row.src].src = row.src;
+}
+
+// Pictures in the page are ready by now.
+window.addEventListener("load", () => {
 const H = layout(false);
 canvas.width = W; canvas.height = H;
 ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -139,6 +169,7 @@ for (let i = 0; i < W * H; i++) if (px[i * 4] < 150) dots[i >> 3] |= 128 >> (i &
 let text = "";
 for (let i = 0; i < dots.length; i += 4096) text += String.fromCharCode(...dots.subarray(i, i + 4096));
 document.getElementById("out").textContent = "DOTS:" + H + ":" + btoa(text) + ":END";
+});
 </script>"""
 
 

@@ -15,6 +15,7 @@ from apps.common.realtime import publish_on_commit
 from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderEdit, OrderItem, OrderItemModifier
 from apps.orders.payments import refresh
 from apps.orders.services import (
+    LOCKED,
     _charge,
     _lock,
     _priced_line,
@@ -45,7 +46,7 @@ def reward_off(order) -> Decimal:
     return used.aggregate(s=Sum("amount"))["s"] or ZERO
 
 
-def _picture(order) -> dict:
+def picture(order) -> dict:
     """The bill as it stands, kept with each edit."""
     return {
         "items": [
@@ -80,7 +81,7 @@ def _more(order, line, quantity) -> None:
         order=order,
         menu_item_id=line.menu_item_id,
         quantity=quantity,
-        **{name: getattr(line, name) for name in ("name", "unit_price", "tax_rate", "hsn_code", "notes", "station", "components")},
+        **{name: getattr(line, name) for name in ("name", "variant", "portion", "unit_price", "tax_rate", "hsn_code", "notes", "station", "components")},
     )
     for modifier in line.modifiers.all():
         OrderItemModifier.objects.create(item=extra, name=modifier.name, price=modifier.price)
@@ -95,7 +96,7 @@ def _less(order, line, quantity, *, wasted, user) -> list[KitchenTicketItem]:
     for dish in waiting.select_related("ticket__order"):
         gone = dish.quantity * quantity / line.quantity
         off = KitchenTicketItem(
-            ticket=dish.ticket, name=dish.name, quantity=gone, station=dish.station, instructions=dish.instructions
+            ticket=dish.ticket, order_item=line, menu_item_id=dish.menu_item_id, name=dish.name, quantity=gone, station=dish.station, instructions=dish.instructions
         )
         stopped.append(off)
         dish.quantity -= gone
@@ -136,9 +137,9 @@ def _change_items(order, rows, *, wasted, user):
             stopped += _less(order, line, old - quantity, wasted=wasted, user=user)
         changes.append(f"{line.name}: {_plain(old)} → {_plain(quantity)}" if quantity else f"{line.name} × {_plain(old)} removed")
     for row, quantity in new:
-        item, modifiers = _priced_line(order.restaurant, row)
-        add_line(order, item, modifiers, row, quantity, item.price)
-        changes.append(f"{item.name} × {_plain(quantity)} added")
+        priced = _priced_line(order.restaurant, row)
+        add_line(order, priced, row, quantity)
+        changes.append(f"{priced.name} × {_plain(quantity)} added")
     return changes, stopped
 
 
@@ -205,6 +206,8 @@ def edit_bill(order: Order, data: dict, user=None) -> OrderEdit:
             return earlier
     if order.status == Order.Status.CANCELLED:
         raise ValidationError({"detail": "This order is cancelled, so its bill cannot be changed"})
+    if order.locked:
+        raise ValidationError({"detail": f"{LOCKED}. Give money back or reverse the bill instead"})
     if order.payment_status == Order.PaymentStatus.REFUNDED:
         raise ValidationError({"detail": "This bill was refunded, so it cannot be changed"})
     if data.get("was_total") is not None and data["was_total"] != order.total:
@@ -212,7 +215,7 @@ def edit_bill(order: Order, data: dict, user=None) -> OrderEdit:
     if order.payments.filter(subscription__isnull=False).exists():
         raise ValidationError({"detail": "This bill was paid from a food subscription. Cancel the order and make it again"})
 
-    before, total_before, owed_before = _picture(order), order.total, order.balance
+    before, total_before, owed_before = picture(order), order.total, order.balance
     changes, stopped = [], []
     if data.get("items") is not None:
         changes, stopped = _change_items(order, data["items"], wasted=bool(data.get("wasted")), user=user)
@@ -253,7 +256,7 @@ def edit_bill(order: Order, data: dict, user=None) -> OrderEdit:
         reason=reason[:255],
         changes=changes,
         before=before,
-        after=_picture(order),
+        after=picture(order),
         total_before=total_before,
         total_after=order.total,
         request_id=data.get("request_id"),

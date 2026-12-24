@@ -6,6 +6,7 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import action
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied
 from rest_framework.response import Response
 
 from apps.accounting.forms import MONEY_FIELDS, MoneyForm, period, read_form, read_request_id
@@ -15,6 +16,7 @@ from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
 from apps.documents.services import delete_attachments
 from apps.inventory.models import (
+    WasteEntry,
     InventoryItem,
     InventoryLedger,
     ItemUnit,
@@ -32,7 +34,6 @@ from apps.inventory.services import (
     credit_return,
     post_ledger,
     receive_purchase,
-    record_waste,
     reject_return,
     set_item_cost,
     settle_purchase,
@@ -48,6 +49,7 @@ from apps.inventory.suppliers import (
     use_credit,
 )
 from apps.inventory.units import UnitBook
+from apps.inventory.waste import approve_waste, may_decide, reject_waste, report_waste
 from apps.inventory.waste_report import waste_report
 from apps.production.models import Recipe
 from apps.restaurants.models import Restaurant
@@ -553,17 +555,21 @@ class ItemViewSet(TenantModelViewSet):
         log_action(request, "inventory.adjusted", item, {"quantity": str(qty)})
         return Response(LedgerSerializer(entry).data)
 
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], permission_action="View")
     def waste(self, request, pk=None):
         """
-        Record wastage against this stock item.
+        Report wastage of this stock item. Stock changes when someone else approves it.
 
         kind: process (peel/shell/trim) | loss (leftover/expired/spoiled)
         reason: peel, shell, trimming, leftover, expired, spoiled, ...
-        quantity: positive amount wasted (deducted from stock), in unit_code or the stock unit
+        quantity: positive amount wasted, in unit_code or the stock unit
         occurred_on, responsible: when it happened and who answers for it
         request_id: sent by the form so a double click is counted once
         """
+        membership = getattr(request, "membership", None)
+        # Cooks may change stock but not add items. They are the ones who see the waste.
+        if membership and not any(membership.has_permission("inventory", act) for act in ("Create", "Edit")):
+            raise PermissionDenied("Your role cannot report waste")
         item = self.get_object()
         try:
             qty = Decimal(str(request.data.get("quantity") or "0"))
@@ -579,16 +585,16 @@ class ItemViewSet(TenantModelViewSet):
         if not qty.is_finite():
             raise serializers.ValidationError({"quantity": "Enter a valid quantity"})
         try:
-            qty = UnitBook().convert(qty, request.data.get("unit_code"), item)
-            entry = record_waste(
+            entry = report_waste(
                 restaurant=request.restaurant,
                 item=item,
                 quantity=qty,
+                unit_code=str(request.data.get("unit_code") or ""),
                 waste_kind=kind,
                 waste_reason=reason,
                 user=request.user,
-                note=note,
-                reference=reference,
+                note=str(note)[:255],
+                reference=str(reference)[:80],
                 request_id=read_request_id(request),
                 occurred_on=occurred_on,
                 responsible=str(request.data.get("responsible") or "").strip()[:120],
@@ -597,11 +603,11 @@ class ItemViewSet(TenantModelViewSet):
             raise serializers.ValidationError({"detail": str(exc)}) from exc
         log_action(
             request,
-            "inventory.waste",
+            "inventory.waste_reported",
             item,
             {"quantity": str(qty), "waste_kind": kind, "waste_reason": reason},
         )
-        return Response(LedgerSerializer(entry).data, status=201)
+        return Response(WasteEntrySerializer(entry, context=self.get_serializer_context()).data, status=201)
 
     @action(detail=True, methods=["get"], url_path="cost-history")
     def cost_history(self, request, pk=None):
@@ -630,6 +636,81 @@ class ItemViewSet(TenantModelViewSet):
             for r in rows
         ]
         return Response(data)
+
+
+class WasteEntrySerializer(serializers.ModelSerializer):
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    stock_unit = serializers.CharField(source="item.unit.code", read_only=True)
+    in_stock = serializers.DecimalField(source="item.quantity", max_digits=14, decimal_places=4, read_only=True)
+    waste_kind_label = serializers.CharField(source="get_waste_kind_display", read_only=True)
+    waste_reason_label = serializers.CharField(source="get_waste_reason_display", read_only=True)
+    submitted_by = serializers.CharField(source="created_by.name", read_only=True, default="")
+    decided_by = serializers.CharField(source="decided_by.name", read_only=True, default="")
+    value = serializers.SerializerMethodField()
+    # Whether the person asking may approve or reject this one.
+    can_decide = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WasteEntry
+        fields = (
+            "id", "item", "item_name", "quantity", "unit_code", "stock_quantity", "stock_unit", "in_stock",
+            "waste_kind", "waste_kind_label", "waste_reason", "waste_reason_label", "note", "reference",
+            "occurred_on", "responsible", "status", "submitted_by", "created_at", "decided_by", "decided_at",
+            "decision_note", "value", "can_decide",
+        )  # fmt: skip
+
+    def get_value(self, entry):
+        """What it cost. Until it is approved, at today's cost. Nothing when the cost was never entered."""
+        if entry.movement_id:
+            return entry.movement.amount
+        return (entry.stock_quantity * entry.item.cost).quantize(Decimal("0.01")) if entry.item.cost else None
+
+    def get_can_decide(self, entry):
+        request = self.context["request"]
+        waiting = entry.status == WasteEntry.Status.PENDING
+        return waiting and may_decide(entry, request.user, getattr(request, "membership", None))
+
+
+class WasteEntryViewSet(TenantModelViewSet):
+    """Waste that was reported: what waits, and who decided what."""
+
+    permission_classes = [HasRestaurantPermission]
+    permission_scope = "inventory"
+    queryset = WasteEntry.objects.select_related("item__unit", "created_by", "decided_by", "movement")
+    serializer_class = WasteEntrySerializer
+    http_method_names = ["get", "post", "head", "options"]
+    filterset_fields = ["status", "item", "waste_kind", "waste_reason"]
+
+    def create(self, request, *args, **kwargs):
+        raise MethodNotAllowed("POST", "Report waste on its stock item")
+
+    def list(self, request, *args, **kwargs):
+        rows, params = self.filter_queryset(self.get_queryset()), request.query_params
+        if params.get("from"):
+            rows = rows.filter(occurred_on__gte=_day(params, "from", None))
+        if params.get("to"):
+            rows = rows.filter(occurred_on__lte=_day(params, "to", None))
+        return Response(self.get_serializer(rows[:500], many=True).data)
+
+    def _decide(self, request, decide, name):
+        entry = self.get_object()
+        if not may_decide(entry, request.user, getattr(request, "membership", None)):
+            raise PermissionDenied("Someone else has to approve or reject the waste you reported")
+        try:
+            decide(entry, user=request.user, note=str(request.data.get("note") or ""))
+        except ValueError as exc:
+            raise serializers.ValidationError({"detail": str(exc)}) from exc
+        about = {"quantity": f"{entry.quantity.normalize():f} {entry.unit_code}", "note": entry.decision_note}
+        log_action(request, f"inventory.waste_{name}", entry, about)
+        return Response(self.get_serializer(self.get_object()).data)
+
+    @action(detail=True, methods=["post"], permission_action="Approve")
+    def approve(self, request, pk=None):
+        return self._decide(request, approve_waste, "approved")
+
+    @action(detail=True, methods=["post"], permission_action="Approve")
+    def reject(self, request, pk=None):
+        return self._decide(request, reject_waste, "rejected")
 
 
 class LedgerViewSet(TenantModelViewSet):

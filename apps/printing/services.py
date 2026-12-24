@@ -13,6 +13,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Max, Q
 from django.utils import timezone
 
+from apps.menu.models import MenuItem
 from apps.notifications.services import notify
 from apps.printing import documents
 from apps.printing.models import Printer, PrintHelper, PrintJob
@@ -29,24 +30,52 @@ NO_ANSWER = timedelta(seconds=90)
 
 
 def printers_for(restaurant, purpose) -> list[Printer]:
-    return list(Printer.objects.filter(restaurant=restaurant, purpose=purpose, is_active=True).select_related("helper"))
+    printers = Printer.objects.filter(restaurant=restaurant, purpose=purpose, is_active=True)
+    return list(printers.select_related("helper").prefetch_related("items", "categories"))
+
+
+def _claims(lines, printers) -> list[set]:
+    """For each line, the printers it was given to. The closest rule wins: the dish, its category, its station.
+
+    So a dish that has a printer of its own does not come out on its category's printer as well.
+    """
+    rules = [
+        ({row.pk for row in printer.items.all()}, {row.pk for row in printer.categories.all()}, set(printer.stations))
+        for printer in printers
+    ]
+    dishes = MenuItem.objects.prefetch_related("categories").in_bulk({_dish(line) for line in lines} - {None})
+    claims = []
+    for line in lines:
+        dish = dishes.get(_dish(line))
+        main = {dish.category_id} if dish and dish.category_id else set()
+        others = {category.pk for category in dish.categories.all()} - main if dish else set()
+        chosen = set()
+        for which, mine in ((0, {dish.pk} if dish else set()), (1, main), (1, others), (2, {line.station})):
+            chosen = {index for index, rule in enumerate(rules) if rule[which] & mine}
+            if chosen:
+                break
+        claims.append(chosen)
+    return claims
+
+
+def _dish(line):
+    # Tickets from before parts had their own dish point to the bill line.
+    return line.menu_item_id or (line.order_item.menu_item_id if line.order_item_id else None)
 
 
 def share_lines(lines, printers) -> list[tuple[Printer | None, list]]:
-    """Which lines go to which kitchen printer. A dish that no printer's stations cover still gets printed."""
+    """Which lines go to which kitchen printer. A dish that no printer covers still gets printed."""
     lines = list(lines)
     if not printers:
         return [(None, lines)]
-    covered = {station for printer in printers for station in printer.stations}
-    everything = [printer for printer in printers if not printer.stations]
+    claims = _claims(lines, printers)
+    everything = {index for index, printer in enumerate(printers) if printer.prints_everything}
     shares = []
     for index, printer in enumerate(printers):
         mine = [
             line
-            for line in lines
-            if not printer.stations
-            or line.station in printer.stations
-            or (not everything and index == 0 and line.station not in covered)
+            for line, claimed in zip(lines, claims)
+            if index in everything or index in claimed or (not everything and index == 0 and not claimed)
         ]
         if mine:
             shares.append((printer, mine))
@@ -111,7 +140,7 @@ def print_ticket(ticket, *, printer=None, auto=False, again=False, request_id=No
     chosen = _chosen(restaurant, Printer.Purpose.KITCHEN, printer, auto)
     if not chosen:
         return []
-    lines = list(ticket.lines.order_by("created_at"))
+    lines = list(ticket.lines.select_related("order_item").order_by("created_at"))
     cancelled = order.status == order.Status.CANCELLED
     made = []
     # The share is worked out over every printer, so each dish lands on the same one each time.
@@ -215,7 +244,7 @@ def order_cancelled(order, user=None):
         tickets.filter(status=Status.WAITING).update(status=Status.CANCELLED, finished_at=timezone.now())
         printed = tickets.filter(status__in=(Status.DONE, Status.PRINTING), copy_number=1, printer__isnull=False)
         for job in printed:
-            lines = list(job.ticket.lines.order_by("created_at"))
+            lines = list(job.ticket.lines.select_related("order_item").order_by("created_at"))
             every = printers_for(order.restaurant, Printer.Purpose.KITCHEN)
             mine = dict(share_lines(lines, every)).get(job.printer, lines)
             _make(

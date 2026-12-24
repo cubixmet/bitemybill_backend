@@ -5,6 +5,7 @@ from apps.reports import views
 urlpatterns = [
     path("overview/", views.OverviewReport.as_view()),
     path("dish-profit/", views.DishProfitReport.as_view()),
+    path("combos/", views.ComboReport.as_view()),
     path("sales/", views.SalesReport.as_view()),
     path("stock/", views.StockReport.as_view()),
     path("production/", views.ProductionReport.as_view()),

@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
@@ -11,11 +12,12 @@ from apps.accounting import books
 from apps.common.realtime import publish_on_commit
 from apps.meal_plans import services as meal_plans
 from apps.meal_plans.models import MealSubscription
+from apps.menu.models import MenuModifierGroup
 from apps.notifications.services import notify
-from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderItem, OrderItemModifier, OrderPayment
+from apps.orders.models import KitchenTicket, KitchenTicketItem, Order, OrderEdit, OrderItem, OrderItemModifier, OrderPayment
 from apps.orders.payments import already_recorded, read_lines, record, refresh
 from apps.orders.stock import check_stock, consume_order_stock, release_order_stock
-from apps.orders.tax import dish_rate, share_discount, tax_breakdown
+from apps.orders.tax import dish_rate, line_amount, share_discount, tax_breakdown
 from apps.printing import services as printing
 
 
@@ -54,42 +56,79 @@ def _quantity(row):
     return quantity
 
 
-def _priced_line(restaurant, row):
+@dataclass
+class Priced:
+    """A dish as it was asked for, at the menu's prices."""
+
+    item: object
+    price: Decimal  # with the size chosen, before add-ons
+    variant: str = ""
+    portion: Decimal = Decimal("1")
+    extras: list = field(default_factory=list)  # [(name, price)]
+
+    @property
+    def name(self) -> str:
+        return f"{self.item.name} ({self.variant})"[:160] if self.variant else self.item.name
+
+
+def _choose_options(item, asked, *, usual=False) -> Priced:
+    """Check the sizes and add-ons asked for against the dish. `usual` picks the first size when none was given."""
+    groups = list(item.modifier_groups.all())
+    options = [(group, option) for group in groups for option in group.options.all()]
+    chosen = []
+    for row in asked:
+        name, pk = (row.get("name") or "").strip().lower(), str(row.get("option") or "")
+        found = next((pair for pair in options if (str(pair[1].pk) == pk if pk else pair[1].name.lower() == name)), None)
+        if found is None:
+            raise ValidationError({"modifiers": f"Unknown modifier for {item.name}"})
+        if found in chosen:
+            raise ValidationError({"modifiers": f"{found[1].name} was chosen twice for {item.name}"})
+        chosen.append(found)
+    priced = Priced(item=item, price=item.price)
+    for group in groups:
+        mine = [option for owner, option in chosen if owner.pk == group.pk]
+        every = list(group.options.all())
+        if group.kind == MenuModifierGroup.Kind.VARIANT:
+            if not mine and group.required and usual:
+                mine = every[:1]
+            if not mine and group.required and every:
+                raise ValidationError({"modifiers": f"Choose a size for {item.name}"})
+            if len(mine) > 1:
+                raise ValidationError({"modifiers": f"Choose one size for {item.name}"})
+            if mine:
+                priced.variant, priced.price, priced.portion = mine[0].name, mine[0].price, mine[0].portion
+            continue
+        if group.required and not usual and len(mine) < min(max(group.min_select, 1), len(every)):
+            raise ValidationError({"modifiers": f"Choose {group.name} for {item.name}"})
+        if group.max_select and len(mine) > group.max_select:
+            raise ValidationError({"modifiers": f"Choose at most {group.max_select} of {group.name} for {item.name}"})
+        priced.extras += [(option.name, option.price) for option in mine]
+    return priced
+
+
+def _priced_line(restaurant, row, *, usual=False) -> Priced:
     """Use the menu's price and name. Ignore the price sent by the client."""
-    from apps.menu.models import MenuItem, MenuModifierOption
+    from apps.menu.models import MenuItem
 
     pk = row.get("menu_item")
     if not pk:
         raise ValidationError({"menu_item": "Each line must be a menu item"})
     item = (
         MenuItem.objects.filter(pk=pk, restaurant=restaurant, deleted_at__isnull=True)
-        .prefetch_related("components__item")
+        .prefetch_related("components__item", "modifier_groups__options")
         .first()
     )
     if item is None:
         raise ValidationError({"menu_item": "menu_item does not belong to this restaurant"})
     if why := item.not_sold_because():
         raise ValidationError({"menu_item": f"{item.name} is not available: {why}"})
-    modifiers = []
-    for mod in row.get("modifiers") or []:
-        name = (mod.get("name") or "").strip()
-        option = (
-            MenuModifierOption.objects.filter(group__item=item, name__iexact=name)
-            .filter(group__restaurant=restaurant)
-            .first()
-        )
-        if option is None:
-            raise ValidationError({"modifiers": f"Unknown modifier for {item.name}"})
-        modifiers.append((option.name, option.price))
-    return item, modifiers
+    return _choose_options(item, row.get("modifiers") or [], usual=usual)
 
 
 def compute_totals(order: Order):
     """Total the bill. Each line keeps the rate it was sold at."""
     items = list(order.items.order_by("created_at", "id").prefetch_related("modifiers"))
-    amounts = [
-        (item.unit_price + sum((mod.price for mod in item.modifiers.all()), Decimal("0"))) * item.quantity for item in items
-    ]
+    amounts = [line_amount(item) for item in items]
     subtotal = sum(amounts, Decimal("0"))
     for item, share in zip(items, share_discount(amounts, order.discount)):
         if item.discount != share:
@@ -125,29 +164,46 @@ def next_order_number(restaurant):
     return f"{prefix}-{max(highest or 0, 1000) + 1}"
 
 
-def add_line(order, item, modifiers, row, quantity, price) -> OrderItem:
+def add_line(order, priced: Priced, row, quantity, price=None) -> OrderItem:
+    item = priced.item
     line = OrderItem.objects.create(
         order=order,
         menu_item=item,
-        name=item.name,
+        name=priced.name,
+        variant=priced.variant,
+        portion=priced.portion,
         quantity=quantity,
-        unit_price=price,
+        unit_price=priced.price if price is None else price,
         tax_rate=dish_rate(item, order.restaurant),
         hsn_code=item.hsn_code,
         notes=row.get("notes") or "",
         station=item.station or row.get("station") or "",
         components=[
             {
+                "menu_item": str(part.item_id),
                 "name": part.item.name,
-                "quantity": str(part.quantity.normalize()) if part.quantity % 1 else str(int(part.quantity)),
+                "quantity": f"{part.quantity.normalize():f}",
+                "price": str(part.item.price),
                 "station": part.item.station,
             }
             for part in (item.components.all() if item.is_combo else [])
         ],
     )
-    for name, extra in modifiers:
+    for name, extra in priced.extras:
         OrderItemModifier.objects.create(item=line, name=name, price=extra)
     return line
+
+
+def _guest(restaurant, data, user):
+    """The saved customer behind the phone number typed at the till. A new number becomes a new customer."""
+    from apps.customers.credit import find_or_add
+
+    phone = (data.get("customer_phone") or "").strip()
+    if data.get("customer") or not phone or user is None or data.get("channel", Order.Channel.POS) != Order.Channel.POS:
+        return
+    customer = find_or_add(restaurant, name=(data.get("customer_name") or "").strip() or phone, phone=phone, user=user)
+    data["customer"], data["customer_phone"] = customer.pk, customer.phone
+    data["customer_name"] = (data.get("customer_name") or "").strip() or customer.name
 
 
 @transaction.atomic
@@ -172,13 +228,15 @@ def create_order(*, restaurant, user, data: dict, agreed_total=None) -> Order:
     discount = _charge(data, "discount")
     delivery_fee = _charge(data, "delivery_fee")
     packaging_fee = _charge(data, "packaging_fee")
+    _guest(restaurant, data, user)
     session_id = _require_same_restaurant(TableSession, data.get("session"), restaurant, "session")
     table_id = _require_same_restaurant(DiningTable, data.get("table"), restaurant, "table")
     if session_id and not table_id:
         table_id = TableSession.objects.values_list("table_id", flat=True).get(pk=session_id)
     customer_id = _require_same_restaurant(RestaurantCustomer, data.get("customer"), restaurant, "customer")
-    priced = [_priced_line(restaurant, row) for row in items_data]
-    prices = [item.price for item, _ in priced]
+    # A meal of a subscription has no one to ask about sizes, so it is the usual one.
+    priced = [_priced_line(restaurant, row, usual=agreed_total is not None) for row in items_data]
+    prices = [line.price for line in priced]
     if agreed_total is not None:
         prices, discount = meal_plans.share_price(list(zip(prices, quantities)), agreed_total)
     order = Order.objects.create(
@@ -203,8 +261,8 @@ def create_order(*, restaurant, user, data: dict, agreed_total=None) -> Order:
         tax_inclusive=agreed_total is not None
         or bool(getattr(getattr(restaurant, "settings", None), "tax_inclusive", False)),
     )
-    for row, quantity, price, (item, modifiers) in zip(items_data, quantities, prices, priced):
-        add_line(order, item, modifiers, row, quantity, price)
+    for row, quantity, price, line in zip(items_data, quantities, prices, priced):
+        add_line(order, line, row, quantity, price)
     compute_totals(order)
     if agreed_total is None and discount > order.subtotal:
         raise ValidationError({"discount": f"The discount is more than the ₹{order.subtotal} of items"})
@@ -249,7 +307,7 @@ def _lock(order: Order):
     Order.objects.select_for_update(no_key=True).get(pk=order.pk)
     order.refresh_from_db(
         fields=[
-            "status", "payment_status", "payment_mode", "amount_paid", "returned_amount", "on_credit",
+            "status", "payment_status", "payment_mode", "amount_paid", "returned_amount", "on_credit", "completed_at",
             "subtotal", "discount", "tax", "tax_lines", "delivery_fee", "packaging_fee", "total",
         ]
     )
@@ -299,11 +357,15 @@ def send_kot(order: Order, user=None):
     )
     for item in new_items:
         # Each part of a combo is its own line, so it reaches the station that cooks it.
-        parts = [(f"{c['name']} ({item.name})", item.quantity * Decimal(c["quantity"]), c["station"]) for c in item.components]
-        for name, quantity, station in parts or [(item.name, item.quantity, item.station)]:
+        parts = [
+            (f"{c['name']} ({item.name})", item.quantity * Decimal(c["quantity"]), c["station"], c.get("menu_item"))
+            for c in item.components
+        ]
+        for name, quantity, station, dish in parts or [(item.name, item.quantity, item.station, item.menu_item_id)]:
             KitchenTicketItem.objects.create(
                 ticket=ticket,
                 order_item=item,
+                menu_item_id=dish,
                 name=name[:160],
                 quantity=quantity,
                 station=station or item.station,
@@ -444,7 +506,8 @@ def finish_if_paid(order: Order, user=None):
             Order.Status.SERVED,
         ):
             order.status = Order.Status.COMPLETED
-        order.save(update_fields=["payment_status", "status", "updated_at"])
+        order.completed_at = order.completed_at or timezone.now()
+        order.save(update_fields=["payment_status", "status", "completed_at", "updated_at"])
     maybe_earn_loyalty(order)
     _publish_order(order)
 
@@ -511,6 +574,7 @@ def refund_order(order: Order, *, refunds=None, method="", reason="", user=None,
     cancelled = order.status == Order.Status.CANCELLED
     if not cancelled and not owed_back and not reason.strip():
         raise ValidationError({"reason": "Say why the money is being given back"})
+    keep = _record_correction(order, OrderEdit.Kind.REFUND, reason, user) if order.locked and not cancelled and not owed_back else None
     lines = read_lines(
         refunds,
         whole=order.amount_paid,
@@ -531,15 +595,49 @@ def refund_order(order: Order, *, refunds=None, method="", reason="", user=None,
     )
     if not cancelled:
         books.post("order", order, user)
+    if keep:
+        keep([f"₹{sum(line['amount'] for line in lines):.2f} given back"])
     _publish_order(order)
     return order
 
 
+LOCKED = "This bill is locked, because it was finished more than 24 hours ago"
+
+
+def _record_correction(order, kind, reason, user):
+    """Keep the locked bill as it was. Returns a function to call when the correction is done."""
+    from apps.orders.editing import picture
+
+    if not reason.strip():
+        raise ValidationError({"reason": "Say why this locked bill is being corrected"})
+    before, total = picture(order), order.amount_due
+
+    def done(changes):
+        OrderEdit.objects.create(
+            restaurant=order.restaurant,
+            created_by=user,
+            order=order,
+            kind=kind,
+            reason=reason.strip()[:255],
+            changes=changes,
+            before=before,
+            after=picture(order),
+            total_before=total,
+            total_after=order.amount_due,
+        )
+
+    return done
+
+
 @transaction.atomic
-def cancel_order(order: Order, *, by_customer=False, user=None):
+def cancel_order(order: Order, *, by_customer=False, user=None, reason=""):
+    """A locked bill is reversed the same way, but only with a reason, and the bill before it is kept."""
     _lock(order)
     if order.status == Order.Status.CANCELLED:
         return order
+    if order.locked and by_customer:
+        raise ValidationError({"detail": LOCKED})
+    keep = _record_correction(order, OrderEdit.Kind.CANCEL, reason, user) if order.locked else None
     if by_customer:
         started = order.tickets.exclude(stage=KitchenTicket.Stage.NEW).exists()
         waiting = order.status in (Order.Status.PENDING, Order.Status.CONFIRMED)
@@ -568,6 +666,8 @@ def cancel_order(order: Order, *, by_customer=False, user=None):
     _publish_order(order)
     publish_on_commit(f"kitchen_{order.restaurant_id}", "kitchen.updated", {"order_id": str(order.id)})
     printing.order_cancelled(order, user)
+    if keep:
+        keep(["Whole bill reversed"])
     if by_customer:
         notify(
             order.restaurant,
@@ -612,8 +712,12 @@ def change_status(order: Order, status: str, user=None):
     _lock(order)
     if order.status == Order.Status.CANCELLED:
         raise ValidationError({"detail": "This order is cancelled"})
+    if order.locked and order.status == Order.Status.COMPLETED and status != order.status:
+        raise ValidationError({"detail": LOCKED})
     order.status = status
-    order.save(update_fields=["status", "updated_at"])
+    if status == Order.Status.COMPLETED:
+        order.completed_at = order.completed_at or timezone.now()
+    order.save(update_fields=["status", "completed_at", "updated_at"])
     if status not in (Order.Status.PENDING, Order.Status.CONFIRMED):
         # Cooking has started, even if nobody sent a ticket to the kitchen.
         consume_order_stock(order, user)

@@ -23,6 +23,8 @@ from apps.notifications.services import notify
 from apps.reports.food_cost import dishes_now, record_costs
 from apps.restaurants.models import Restaurant
 from apps.staff.models import DailyWageSettlement, PayrollRun, StaffProfile
+from apps.todos.models import Todo
+from apps.todos.routines import make_due
 
 log = logging.getLogger(__name__)
 ZERO = Decimal("0")
@@ -232,7 +234,20 @@ def salaries(restaurant, today):
             notify(restaurant, "payroll_due", "Daily wages are waiting", f"{rupees(left)} left to pay.", key=f"wages:{today}")
 
 
+def routine_work(restaurant, today):
+    """Yesterday's routine tasks that nobody marked as done."""
+    make_due(restaurant, today)
+    missed = Todo.objects.filter(
+        restaurant=restaurant, routine_day=today - timedelta(days=1), status=Todo.Status.OPEN
+    ).order_by("due_at")
+    titles = [task.title for task in missed]
+    if titles:
+        title = f"{count(len(titles), 'routine task was', 'routine tasks were')} not done yesterday"
+        notify(restaurant, "tasks_missed", title, f"{names(titles)}.", key=f"routines:{today}")
+
+
 CHECKS = (
+    routine_work,
     bills_to_pay,
     suppliers_to_pay,
     customers_to_pay,

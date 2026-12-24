@@ -23,6 +23,9 @@ STAFF = {
     "stock_short": Kind("Stock below zero", "inventory", "/dashboard/inventory/items", "More was sold than was on record"),
     "stock_problem": Kind("Stock not updated", "inventory", "/dashboard/recipes", "A recipe stopped a stock update"),
     "expiry": Kind("Food about to expire", "inventory", "/dashboard/inventory/items", "Use it or record the waste"),
+    "waste_waiting": Kind(
+        "Waste to approve", "inventory", "/dashboard/inventory/wastage", "Stock changes when you approve it"
+    ),
     "wastage": Kind("High wastage", "inventory", "/dashboard/inventory/wastage", "A weekly check on Mondays"),
     "food_cost": Kind("Food cost", "recipe_costs", "/dashboard/reports?tab=food-cost", "A dish went over its target"),
     "payables": Kind("Bills to pay", "expenses", "/dashboard/expenses/bills", "Coming up, due and overdue"),
@@ -31,6 +34,7 @@ STAFF = {
     "subscription_ending": Kind("Meal plans ending", "customers", "/dashboard/meal-plans", "Ask the customer to renew"),
     "payroll_due": Kind("Salaries", "payroll", "/dashboard/payroll", "Last month is not approved or paid yet"),
     "books_problem": Kind("Accounts", "accounting", "/dashboard/accounting", "The books need a check"),
+    "tasks_missed": Kind("Missed routine tasks", "todos", "/dashboard/todos", "A daily check for the day before"),
     "info": Kind("Other news"),
 }
 

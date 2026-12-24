@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 
 from django.db import transaction
@@ -35,17 +36,53 @@ def combo_figures(item) -> dict:
 
 
 class ModifierOptionSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(required=False)
+
     class Meta:
         model = MenuModifierOption
-        fields = ("id", "name", "price")
+        fields = ("id", "name", "price", "portion")
+        extra_kwargs = {"price": {"min_value": Decimal("0")}, "portion": {"min_value": Decimal("0.001")}}
 
 
 class ModifierGroupSerializer(serializers.ModelSerializer):
-    options = ModifierOptionSerializer(many=True, read_only=True)
+    id = serializers.UUIDField(required=False)
+    options = ModifierOptionSerializer(many=True)
 
     class Meta:
         model = MenuModifierGroup
-        fields = ("id", "name", "required", "min_select", "max_select", "options")
+        fields = ("id", "kind", "name", "required", "min_select", "max_select", "options")
+
+    def validate(self, attrs):
+        names = [option["name"].strip().lower() for option in attrs["options"]]
+        if not names:
+            raise serializers.ValidationError({"options": f"Add at least one choice to {attrs['name']}"})
+        if len(set(names)) != len(names):
+            raise serializers.ValidationError({"options": f"Two choices in {attrs['name']} have the same name"})
+        most = attrs.get("max_select", 0)
+        if attrs.get("kind") == MenuModifierGroup.Kind.VARIANT:
+            attrs["max_select"] = 1
+        elif most and attrs.get("min_select", 0) > most:
+            raise serializers.ValidationError({"min_select": "The least to choose is more than the most"})
+        return attrs
+
+
+def save_modifier_groups(item, groups):
+    """`groups` is every size and add-on of the dish. What is left out goes. Past bills keep their own copy."""
+
+    def save(model, rows, owner, **fixed):
+        kept = {row.pk: row for row in owner}
+        for order, row in enumerate(rows):
+            values = {**{name: value for name, value in row.items() if name not in ("id", "options")}, "sort_order": order}
+            record = kept.pop(row.get("id"), None) or model(restaurant_id=item.restaurant_id, **fixed)
+            for name, value in values.items():
+                setattr(record, name, value)
+            record.save()
+            yield record, row
+        model.objects.filter(pk__in=list(kept)).delete()
+
+    for group, row in save(MenuModifierGroup, groups, item.modifier_groups.all(), item=item):
+        list(save(MenuModifierOption, row["options"], group.options.all(), group=group))
+    getattr(item, "_prefetched_objects_cache", {}).pop("modifier_groups", None)
 
 
 class MenuCategoryBriefSerializer(serializers.ModelSerializer):
@@ -61,11 +98,14 @@ class ComboComponentSerializer(serializers.ModelSerializer):
     class Meta:
         model = ComboComponent
         fields = ("item", "name", "price", "quantity")
-        extra_kwargs = {"quantity": {"min_value": Decimal("0.01")}}
+        extra_kwargs = {"quantity": {"min_value": Decimal("0.001")}}
 
 
 class MenuItemSerializer(serializers.ModelSerializer):
-    modifier_groups = ModifierGroupSerializer(many=True, read_only=True)
+    modifier_groups = ModifierGroupSerializer(many=True, required=False)
+    suggestions = serializers.PrimaryKeyRelatedField(
+        many=True, required=False, queryset=MenuItem.objects.filter(deleted_at__isnull=True)
+    )
     category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
     categories = MenuCategoryBriefSerializer(many=True, read_only=True)
     category_ids = serializers.PrimaryKeyRelatedField(
@@ -88,6 +128,8 @@ class MenuItemSerializer(serializers.ModelSerializer):
             "categories",
             "category_ids",
             "name",
+            "short_code",
+            "suggestions",
             "description",
             "price",
             "cost",
@@ -142,6 +184,7 @@ class MenuItemSerializer(serializers.ModelSerializer):
                 UnitBook().factor(value("stock_unit", ""), stock_item)
             except ValueError as exc:
                 raise serializers.ValidationError({"stock_unit": str(exc)}) from exc
+        self._check_choices(attrs)
         parts = attrs.get("components")
         if is_combo:
             if self.instance and self.instance.in_combos.exists():
@@ -161,6 +204,37 @@ class MenuItemSerializer(serializers.ModelSerializer):
         elif self.instance is None and attrs.get("price") is None:
             raise serializers.ValidationError({"price": "Enter the price"})
         return attrs
+
+    def _check_choices(self, attrs):
+        """A dish sold only by size has the price of its smallest size on the menu."""
+        groups = attrs.get("modifier_groups")
+        sizes = [group for group in groups or [] if group.get("kind") == MenuModifierGroup.Kind.VARIANT]
+        if len(sizes) > 1:
+            raise serializers.ValidationError({"modifier_groups": "Put all the sizes in one list"})
+        if groups is None and "price" in attrs and self.instance:
+            sizes = self.instance.modifier_groups.filter(kind=MenuModifierGroup.Kind.VARIANT, required=True)
+            prices = [option.price for group in sizes for option in group.options.all()]
+        else:
+            prices = [option.get("price", 0) for group in sizes if group.get("required") for option in group["options"]]
+        if prices and not attrs.get("is_combo", getattr(self.instance, "is_combo", False)):
+            attrs["price"] = min(prices)
+        if self.instance and self.instance in attrs.get("suggestions", []):
+            raise serializers.ValidationError({"suggestions": "A dish cannot suggest itself"})
+
+    def validate_short_code(self, code):
+        code = code.strip().upper()
+        if not code:
+            return ""
+        if not re.fullmatch(r"[A-Z0-9-]+", code):
+            raise serializers.ValidationError("Use letters, numbers and dashes only")
+        others = MenuItem.objects.filter(
+            restaurant=self.context["request"].restaurant, short_code=code, deleted_at__isnull=True
+        )
+        if self.instance:
+            others = others.exclude(pk=self.instance.pk)
+        if taken := others.first():
+            raise serializers.ValidationError(f"{taken.name} already uses the code {code}")
+        return code
 
     def _check_offer(self, value, parts):
         start, end = value("offer_from"), value("offer_until")
@@ -247,6 +321,7 @@ class MenuItemSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         categories = validated_data.pop("categories", None)
         parts = validated_data.pop("components", [])
+        groups = validated_data.pop("modifier_groups", [])
         primary = validated_data.get("category")
         if validated_data.get("is_combo"):
             validated_data.setdefault("price", Decimal("0"))
@@ -259,15 +334,19 @@ class MenuItemSerializer(serializers.ModelSerializer):
         self._apply_categories(item, categories, primary=primary)
         self._apply_components(item, parts)
         self._set_offer_price(item)
+        save_modifier_groups(item, groups)
         return item
 
     @transaction.atomic
     def update(self, instance, validated_data):
         categories = validated_data.pop("categories", None)
         parts = validated_data.pop("components", None)
+        groups = validated_data.pop("modifier_groups", None)
         primary = validated_data.get("category", serializers.empty)
         old_price = instance.price
         item = super().update(instance, validated_data)
+        if groups is not None:
+            save_modifier_groups(item, groups)
         self._apply_components(item, parts)
         self._set_offer_price(item)
         if item.price != old_price:
@@ -385,7 +464,8 @@ class MenuCategorySerializer(serializers.ModelSerializer):
         candidate = root
         n = 2
         while True:
-            qs = MenuCategory.objects.filter(restaurant=restaurant, slug=candidate, deleted_at__isnull=True)
+            # Deleted ones too: the database keeps their slug.
+            qs = MenuCategory.objects.filter(restaurant=restaurant, slug=candidate)
             if exclude_id:
                 qs = qs.exclude(pk=exclude_id)
             if not qs.exists():
@@ -398,6 +478,11 @@ class MenuCategorySerializer(serializers.ModelSerializer):
         restaurant = getattr(request, "restaurant", None) if request else None
         name = attrs.get("name") or getattr(self.instance, "name", "") or ""
         creating = self.instance is None
+        if restaurant is not None and "name" in attrs:
+            attrs["name"] = name = " ".join(name.split())
+            same = MenuCategory.objects.filter(restaurant=restaurant, name__iexact=name, deleted_at__isnull=True)
+            if (creating or name.lower() != self.instance.name.lower()) and same.exists():
+                raise serializers.ValidationError({"name": f"You already have a category called {same.first().name}"})
         # Keep existing slug on update unless client sends slug (including blank → regenerate).
         if creating or "slug" in attrs:
             slug_in = (attrs.get("slug") or "").strip() or name
@@ -470,11 +555,11 @@ class MenuItemViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "menu"
     queryset = with_stock_links(
-        MenuItem.objects.select_related("category").prefetch_related("categories", "modifier_groups__options")
+        MenuItem.objects.select_related("category").prefetch_related("categories", "modifier_groups__options", "suggestions")
     )
     serializer_class = MenuItemSerializer
     filterset_fields = ["category", "is_available"]
-    search_fields = ["name"]
+    search_fields = ["name", "short_code"]
 
     def get_serializer_context(self):
         return {**super().get_serializer_context(), "units": UnitBook()}

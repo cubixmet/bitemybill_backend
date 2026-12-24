@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -5,6 +6,10 @@ from django.db import models
 from django.utils import timezone
 
 from apps.common.models import RestaurantOwnedModel, TimeStampedModel
+
+
+# A finished bill can be changed for this long. After that it is only corrected, on the record.
+BILL_LOCK = timedelta(hours=24)
 
 
 class DiningTable(RestaurantOwnedModel):
@@ -100,6 +105,8 @@ class Order(RestaurantOwnedModel):
     # Refunded while the order stands, for example for a spoiled dish. Lowers the sale.
     returned_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     cancelled_at = models.DateTimeField(null=True, blank=True)
+    # When the bill was first settled or completed. The time to correct it freely runs from here.
+    completed_at = models.DateTimeField(null=True, blank=True)
     # The customer took it on account and pays later.
     on_credit = models.BooleanField(default=False)
     # Sent by the till with a new order, so a double tap or a retry makes one order.
@@ -122,6 +129,19 @@ class Order(RestaurantOwnedModel):
                 name="order_request_once",
             )
         ]
+
+    @property
+    def locks_at(self):
+        """When this bill closes for changes, by the server's clock. Nothing while it is still open."""
+        settled = self.payment_status in (self.PaymentStatus.PAID, self.PaymentStatus.REFUNDED) or self.on_credit
+        done = settled or self.status in (self.Status.COMPLETED, self.Status.CANCELLED)
+        # Bills older than `completed_at` count from the day they were made.
+        start = self.completed_at or (self.placed_at if done else None)
+        return start + BILL_LOCK if start else None
+
+    @property
+    def locked(self) -> bool:
+        return bool(self.locks_at and timezone.now() >= self.locks_at)
 
     @property
     def amount_due(self):
@@ -195,15 +215,18 @@ class OrderItem(TimeStampedModel):
 
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
     menu_item = models.ForeignKey("menu.MenuItem", null=True, on_delete=models.SET_NULL)
-    name = models.CharField(max_length=160)
-    quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
+    name = models.CharField(max_length=160)  # with the size chosen: "Biriyani (Half)"
+    variant = models.CharField(max_length=80, blank=True, default="")
+    # How much of the dish's recipe or stock one of these uses.
+    portion = models.DecimalField(max_digits=8, decimal_places=3, default=1)
+    quantity = models.DecimalField(max_digits=10, decimal_places=3, default=1)
     unit_price = models.DecimalField(max_digits=12, decimal_places=2)
     tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     hsn_code = models.CharField(max_length=10, blank=True, default="")
     notes = models.CharField(max_length=255, blank=True)
     station = models.CharField(max_length=40, blank=True)
     kitchen_status = models.CharField(max_length=20, default="queued")
-    # What a combo contained when it was sold: [{"name", "quantity", "station"}]
+    # What a combo contained when it was sold: [{"menu_item", "name", "quantity", "price", "station"}]
     components = models.JSONField(default=list, blank=True)
     stock_status = models.CharField(max_length=16, choices=StockStatus.choices, default=StockStatus.PENDING)
     # Food cost of the whole line when it was sold. Empty when it was not known.
@@ -219,6 +242,13 @@ class OrderItem(TimeStampedModel):
 class OrderEdit(RestaurantOwnedModel):
     """One change to a bill after it was made: who, when, why, and the bill before and after."""
 
+    class Kind(models.TextChoices):
+        EDIT = "edit", "Bill edited"
+        # Made after the bill was locked. The lines of the bill stay as they were sold.
+        REFUND = "refund", "Money given back"
+        CANCEL = "cancel", "Bill reversed"
+
+    kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.EDIT)
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="edits")
     reason = models.CharField(max_length=255)
     changes = models.JSONField(default=list)  # ["Tea: 2 → 1", …]
@@ -266,8 +296,10 @@ class KitchenTicketItem(TimeStampedModel):
 
     ticket = models.ForeignKey(KitchenTicket, on_delete=models.CASCADE, related_name="lines")
     order_item = models.ForeignKey(OrderItem, on_delete=models.CASCADE)
+    # The dish to cook. For a combo it is the part, so each part finds its own printer.
+    menu_item = models.ForeignKey("menu.MenuItem", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     name = models.CharField(max_length=160)
-    quantity = models.DecimalField(max_digits=10, decimal_places=2)
+    quantity = models.DecimalField(max_digits=10, decimal_places=3)
     station = models.CharField(max_length=40, blank=True)
     instructions = models.CharField(max_length=255, blank=True)
     stage = models.CharField(max_length=20, choices=Stage.choices, default=Stage.QUEUED)

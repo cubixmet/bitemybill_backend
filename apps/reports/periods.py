@@ -2,18 +2,18 @@
 
 from datetime import date, timedelta
 
-from django.db.models.functions import TruncDate, TruncMonth, TruncYear
+from django.db.models.functions import TruncDate, TruncMonth, TruncWeek, TruncYear
 from rest_framework.exceptions import ValidationError
 
 from apps.expenses.bills import add_months
 
-_TRUNC = {"day": TruncDate, "month": TruncMonth, "year": TruncYear}
+_TRUNC = {"day": TruncDate, "week": TruncWeek, "month": TruncMonth, "year": TruncYear}
 _MOST = 400
 
 
 def choose_step(start: date, end: date, asked: str = "") -> str:
     if asked and asked not in _TRUNC:
-        raise ValidationError({"by": "Choose day, month or year"})
+        raise ValidationError({"by": "Choose day, week, month or year"})
     days = (end - start).days + 1
     step = asked or ("day" if days <= 45 else "month" if days <= 1100 else "year")
     if step == "day" and days > _MOST:
@@ -22,14 +22,15 @@ def choose_step(start: date, end: date, asked: str = "") -> str:
 
 
 def first_day(day: date, step: str) -> date:
-    return {"day": day, "month": day.replace(day=1), "year": day.replace(month=1, day=1)}[step]
+    return {"day": day, "week": day - timedelta(days=day.weekday()), "month": day.replace(day=1), "year": day.replace(month=1, day=1)}[step]
 
 
 def buckets(start: date, end: date, step: str) -> list[date]:
     days, day = [], first_day(start, step)
     while day <= end:
         days.append(day)
-        day = day + timedelta(days=1) if step == "day" else add_months(day, 1 if step == "month" else 12)
+        length = {"day": 1, "week": 7}.get(step)
+        day = day + timedelta(days=length) if length else add_months(day, 1 if step == "month" else 12)
     return days
 
 

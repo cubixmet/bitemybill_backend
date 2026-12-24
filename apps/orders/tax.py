@@ -6,6 +6,12 @@ ZERO = Decimal("0")
 PAISA = Decimal("0.01")
 
 
+def line_amount(line) -> Decimal:
+    """What one line of a bill comes to, to the paisa: 0.125 kg at ₹333 is ₹41.63."""
+    each = line.unit_price + sum((extra.price for extra in line.modifiers.all()), ZERO)
+    return (each * line.quantity).quantize(PAISA, ROUND_HALF_UP)
+
+
 def shop_rate(restaurant) -> Decimal:
     settings = getattr(restaurant, "settings", None)
     return settings.tax_rate if settings and settings.tax_enabled else ZERO

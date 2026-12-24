@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -60,14 +61,17 @@ class SessionSerializer(serializers.ModelSerializer):
 
 
 class ModifierInSerializer(serializers.Serializer):
-    name = serializers.CharField()
-    price = serializers.DecimalField(max_digits=12, decimal_places=2)
+    """A size or an add-on, by id or by name. Its price comes from the menu."""
+
+    option = serializers.UUIDField(required=False)
+    name = serializers.CharField(required=False)
+    price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
 
 
 class OrderItemInSerializer(serializers.Serializer):
     menu_item = serializers.UUIDField(required=False)
     name = serializers.CharField()
-    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=1)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=3, default=1)
     unit_price = serializers.DecimalField(max_digits=12, decimal_places=2)
     notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
     station = serializers.CharField(required=False, allow_blank=True)
@@ -99,7 +103,7 @@ class OrderItemOutSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderItem
-        fields = ("id", "menu_item", "name", "quantity", "unit_price", "notes", "station", "kitchen_status", "components", "modifiers", "tax_rate", "hsn_code")
+        fields = ("id", "menu_item", "name", "variant", "quantity", "unit_price", "notes", "station", "kitchen_status", "components", "modifiers", "tax_rate", "hsn_code")
 
     def get_modifiers(self, obj):
         return [{"name": m.name, "price": m.price} for m in obj.modifiers.all()]
@@ -150,7 +154,7 @@ class EditLineSerializer(serializers.Serializer):
 
     id = serializers.UUIDField(required=False)
     menu_item = serializers.UUIDField(required=False)
-    quantity = serializers.DecimalField(max_digits=10, decimal_places=2)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=3)
     notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
     modifiers = ModifierInSerializer(many=True, required=False)
 
@@ -175,7 +179,7 @@ class OrderEditSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderEdit
-        fields = ("id", "reason", "changes", "before", "after", "total_before", "total_after", "by", "created_at")
+        fields = ("id", "kind", "reason", "changes", "before", "after", "total_before", "total_after", "by", "created_at")
 
 
 def _read(serializer_class, request):
@@ -242,7 +246,7 @@ class StaffOrderSerializer(OrderSerializer):
     reward_discount = serializers.SerializerMethodField()
 
     class Meta(OrderSerializer.Meta):
-        fields = (*OrderSerializer.Meta.fields, "edits", "reward_discount")
+        fields = (*OrderSerializer.Meta.fields, "edits", "reward_discount", "completed_at", "locked", "locks_at")
 
     def get_reward_discount(self, obj):
         return sum((r.amount for r in obj.rewardredemption_set.all() if r.status == r.Status.APPLIED), Decimal("0"))
@@ -438,10 +442,15 @@ class OrderViewSet(TenantModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         order = self.get_object()
-        already = order.status == Order.Status.CANCELLED
-        order = cancel_order(order, user=request.user)
+        already, locked = order.status == Order.Status.CANCELLED, order.locked
+        reason = str(request.data.get("reason") or "").strip()
+        membership = getattr(request, "membership", None)
+        if locked and not already and membership and not membership.has_permission("billing", "Refund"):
+            raise PermissionDenied("This bill is locked. Only someone who may give refunds can reverse it")
+        order = cancel_order(order, user=request.user, reason=reason)
         if not already:
-            log_action(request, "order.cancelled", order, {"total": order.total, "to_give_back": order.refund_due})
+            payload = {"total": order.total, "to_give_back": order.refund_due}
+            log_action(request, "order.reversed" if locked else "order.cancelled", order, {**payload, "reason": reason} if reason else payload)
         return Response(StaffOrderSerializer(order).data)
 
 

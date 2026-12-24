@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 from apps.common.permissions import HasRestaurantPermission
 from apps.common.viewsets import TenantModelViewSet
 from apps.inventory.models import PurchaseOrder
-from apps.menu.models import MenuItem
+from apps.menu.models import MenuCategory, MenuItem
 from apps.orders.models import KitchenTicket, Order
 from apps.printing import documents, services
 from apps.printing.models import Printer, PrintHelper, PrintJob
@@ -54,6 +54,8 @@ class HelperViewSet(TenantModelViewSet):
 class PrinterSerializer(serializers.ModelSerializer):
     copies = serializers.IntegerField(min_value=1, max_value=5, required=False)
     port = serializers.IntegerField(min_value=1, max_value=65535, required=False)
+    categories = serializers.PrimaryKeyRelatedField(many=True, queryset=MenuCategory.objects.all(), required=False)
+    items = serializers.PrimaryKeyRelatedField(many=True, queryset=MenuItem.objects.all(), required=False)
     stations = serializers.ListField(child=serializers.CharField(max_length=40), required=False)
     needs_helper = serializers.BooleanField(read_only=True)
     ready = serializers.SerializerMethodField()
@@ -62,6 +64,7 @@ class PrinterSerializer(serializers.ModelSerializer):
         model = Printer
         fields = (
             "id", "name", "purpose", "connection", "paper", "host", "port", "queue", "helper", "stations",
+            "categories", "items",
             "copies", "large_text", "cut", "auto_print", "is_active", "needs_helper", "ready",
         )  # fmt: skip
 
@@ -89,7 +92,7 @@ class PrinterSerializer(serializers.ModelSerializer):
 class PrinterViewSet(TenantModelViewSet):
     permission_classes = [HasRestaurantPermission]
     permission_action = None
-    queryset = Printer.objects.select_related("helper")
+    queryset = Printer.objects.select_related("helper").prefetch_related("items", "categories")
     serializer_class = PrinterSerializer
 
     def get_permissions(self):
@@ -134,7 +137,7 @@ def job_reply(job, made) -> dict:
         usual = Printer.Paper.A4 if job.kind == PrintJob.Kind.PURCHASE else Printer.Paper.MM80
         paper = job.printer.paper if job.printer else usual
         copies = job.printer.copies if job.printer else 1
-        html = documents.as_html(job.document, paper)
+        html = documents.as_html(documents.with_picture(job.document, job.restaurant), paper)
         data["page"] = {
             "html": "<div style='break-after:page'></div>".join([html] * copies),
             "css": documents.page_css(paper),
@@ -271,7 +274,7 @@ class HelperNextView(_HelperView):
                 "job": {
                     "id": str(job.pk),
                     "title": job.title,
-                    "rows": job.document["rows"],
+                    "rows": documents.with_picture(job.document, helper.restaurant)["rows"],
                     "paper": printer.paper,
                     "copies": printer.copies,
                     "cut": printer.cut,

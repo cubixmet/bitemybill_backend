@@ -47,7 +47,7 @@ def _plan(order, lines):
         if dish is not None:
             try:
                 _prepare_output_items(dish)
-                uses = [use for use in dish_uses(dish, line.quantity, book) if use.gross > 0]
+                uses = [use for use in dish_uses(dish, line.quantity * line.portion, book) if use.gross > 0]
             except ValueError as exc:
                 notify(
                     order.restaurant,
@@ -116,7 +116,7 @@ def consume_order_stock(order: Order, user=None):
                 raise ValidationError({"detail": str(exc)}) from exc
         # Kept with the sale, so a later price change does not rewrite old profit.
         each = dish_cost(dish, book).amount if dish else None
-        line.food_cost = None if each is None else (each * line.quantity).quantize(MONEY)
+        line.food_cost = None if each is None else (each * line.quantity * line.portion).quantize(MONEY)
         line.stock_status = OrderItem.StockStatus.DEDUCTED if uses else OrderItem.StockStatus.NOT_TRACKED
         line.save(update_fields=["food_cost", "stock_status", "updated_at"])
     if any(uses for _, _, uses in plan):

@@ -75,6 +75,15 @@ def _infer_waste_meta(*, waste_kind="", waste_reason="", note=""):
     return kind, reason
 
 
+def waste_meta(waste_kind, waste_reason, note="") -> tuple[str, str]:
+    kind, reason = _infer_waste_meta(waste_kind=waste_kind, waste_reason=waste_reason, note=note)
+    if not kind or not reason:
+        raise ValueError("Choose wastage type and reason")
+    if reason not in InventoryLedger.WasteReason.values or kind not in InventoryLedger.WasteKind.values:
+        raise ValueError("Choose wastage type and reason")
+    return kind, reason
+
+
 def _change_value(item, change, *, entry_type, user, source, note=""):
     """Record that the stock on hand is worth more or less, without any of it moving."""
     change = change.quantize(MONEY, ROUND_HALF_UP)
@@ -235,9 +244,7 @@ def record_waste(
     qty = abs(Decimal(quantity))
     if qty <= 0:
         raise ValueError("Wastage quantity must be greater than zero")
-    kind, reason = _infer_waste_meta(waste_kind=waste_kind, waste_reason=waste_reason, note=note)
-    if not kind or not reason:
-        raise ValueError("Choose wastage type and reason")
+    kind, reason = waste_meta(waste_kind, waste_reason, note)
     label = dict(InventoryLedger.WasteReason.choices).get(reason, reason)
     kind_label = dict(InventoryLedger.WasteKind.choices).get(kind, kind)
     composed = note.strip() or f"{kind_label} · {label}"

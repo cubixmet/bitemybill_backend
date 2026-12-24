@@ -8,12 +8,14 @@ from apps.inventory.views import (
     ReturnViewSet,
     SupplierViewSet,
     UnitViewSet,
+    WasteEntryViewSet,
 )
 
 router = DefaultRouter()
 router.register("units", UnitViewSet, basename="inv-units")
 router.register("items", ItemViewSet, basename="inv-items")
 router.register("movements", LedgerViewSet, basename="inv-movements")
+router.register("waste-entries", WasteEntryViewSet, basename="inv-waste")
 router.register("suppliers", SupplierViewSet, basename="inv-suppliers")
 router.register("purchases", PurchaseViewSet, basename="inv-purchases")
 router.register("returns", ReturnViewSet, basename="inv-returns")

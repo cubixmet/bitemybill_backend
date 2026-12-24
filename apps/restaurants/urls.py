@@ -1,6 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from apps.restaurants.bill_banner import BillBannerView
 from apps.restaurants.roles import RoleViewSet
 from apps.restaurants.storefront_admin_views import (
     StorefrontAPITokenListCreateView,
@@ -25,6 +26,7 @@ urlpatterns = [
     path("", MyRestaurantsView.as_view()),
     path("<uuid:pk>/", RestaurantDetailView.as_view()),
     path("current/settings/", RestaurantSettingsView.as_view()),
+    path("current/bill-banner/", BillBannerView.as_view()),
     path("current/modules/", ModuleToggleView.as_view()),
     path("current/storefront/", StorefrontConfigView.as_view()),
     path("current/storefront/tokens/", StorefrontAPITokenListCreateView.as_view()),

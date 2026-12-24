@@ -94,6 +94,8 @@ class RestaurantSettings(TimeStampedModel):
     min_order = models.DecimalField(max_digits=10, decimal_places=2, default=300)
     delivery_radius_km = models.DecimalField(max_digits=6, decimal_places=2, default=6)
     invoice_footer = models.TextField(blank=True)
+    # A line at the very top of the bill, such as an offer. The picture is a BillBanner.
+    bill_banner_text = models.CharField(max_length=160, blank=True, default="")
     # Off: a sale goes through, stock shows the shortage and staff are told.
     block_sale_when_short = models.BooleanField(default=False)
     # Food cost limits. A dish or its category may have a target of its own.
@@ -124,6 +126,15 @@ class RestaurantSettings(TimeStampedModel):
         with transaction.atomic():
             super().save(*args, **kwargs)
             TaxSlab.ensure(self.restaurant_id, self.tax_rate, *([TaxSlab.USUAL_RATE] if is_new else []))
+
+
+class BillBanner(TimeStampedModel):
+    """The picture at the top of printed bills, ready for the printer. Apart, because settings load often."""
+
+    restaurant = models.OneToOneField(Restaurant, on_delete=models.CASCADE, related_name="bill_banner")
+    image = models.TextField()  # a data: address of a small grey PNG
+    width = models.PositiveSmallIntegerField()
+    height = models.PositiveSmallIntegerField()
 
 
 class TaxSlab(RestaurantOwnedModel):

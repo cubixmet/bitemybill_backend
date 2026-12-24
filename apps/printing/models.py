@@ -48,7 +48,10 @@ class Printer(RestaurantOwnedModel):
     port = models.PositiveIntegerField(default=9100)
     queue = models.CharField(max_length=160, blank=True)  # its name on the helper's computer
     helper = models.ForeignKey(PrintHelper, null=True, blank=True, on_delete=models.PROTECT, related_name="printers")
-    # Kitchen only. Empty: every station.
+    # Kitchen only: what this printer prints. With all three empty it prints everything.
+    # A dish named here goes before its category, and a category before a station.
+    items = models.ManyToManyField("menu.MenuItem", blank=True, related_name="+")
+    categories = models.ManyToManyField("menu.MenuCategory", blank=True, related_name="+")
     stations = models.JSONField(default=list, blank=True)
     copies = models.PositiveSmallIntegerField(default=1)
     large_text = models.BooleanField(default=False)
@@ -59,6 +62,10 @@ class Printer(RestaurantOwnedModel):
 
     class Meta:
         ordering = ["purpose", "name"]
+
+    @property
+    def prints_everything(self) -> bool:
+        return not (self.items.all() or self.categories.all() or self.stations)
 
     @property
     def needs_helper(self) -> bool:

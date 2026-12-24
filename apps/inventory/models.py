@@ -146,6 +146,52 @@ class InventoryLedger(RestaurantOwnedModel):
         ]
 
 
+class WasteEntry(RestaurantOwnedModel):
+    """Waste someone reported. Stock changes only when somebody else approves it."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
+    item = models.ForeignKey(InventoryItem, on_delete=models.PROTECT, related_name="waste_entries")
+    quantity = models.DecimalField(max_digits=14, decimal_places=4)  # as it was typed, in `unit_code`
+    unit_code = models.CharField(max_length=16)
+    stock_quantity = models.DecimalField(max_digits=14, decimal_places=4)  # the same in the item's stock unit
+    waste_kind = models.CharField(max_length=16, choices=InventoryLedger.WasteKind.choices)
+    waste_reason = models.CharField(max_length=24, choices=InventoryLedger.WasteReason.choices)
+    note = models.CharField(max_length=255, blank=True)
+    reference = models.CharField(max_length=80, blank=True)
+    occurred_on = models.DateField(default=timezone.localdate)
+    responsible = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=255, blank=True)
+    # Set for food left over from a batch, which lowers what the batch made as well.
+    batch = models.ForeignKey(
+        "production.ProductionBatch", null=True, blank=True, on_delete=models.CASCADE, related_name="waste_entries"
+    )
+    # The stock movement the approval made.
+    movement = models.OneToOneField(
+        InventoryLedger, null=True, blank=True, on_delete=models.SET_NULL, related_name="waste_entry"
+    )
+    request_id = models.UUIDField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["restaurant", "status", "-created_at"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "request_id"],
+                condition=models.Q(request_id__isnull=False),
+                name="waste_entry_request_once",
+            )
+        ]
+
+
 class Supplier(RestaurantOwnedModel):
     name = models.CharField(max_length=160)
     contact = models.CharField(max_length=120, blank=True)

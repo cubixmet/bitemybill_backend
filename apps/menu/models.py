@@ -48,6 +48,8 @@ class MenuItem(RestaurantOwnedModel, SoftDeleteModel):
         blank=True,
     )
     name = models.CharField(max_length=160)
+    # Typed at the till to find the dish quickly. Always in capitals; empty means none.
+    short_code = models.CharField(max_length=12, blank=True, default="")
     description = models.TextField(blank=True)
     price = models.DecimalField(max_digits=12, decimal_places=2)
     cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
@@ -82,9 +84,18 @@ class MenuItem(RestaurantOwnedModel, SoftDeleteModel):
     offer_until = models.DateField(null=True, blank=True)
     # Empty means the category's target, or else the shop's.
     target_food_cost_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    # What staff should offer with this dish.
+    suggestions = models.ManyToManyField("self", symmetrical=False, related_name="suggested_with", blank=True)
 
     class Meta:
         ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "short_code"],
+                condition=models.Q(deleted_at__isnull=True) & ~models.Q(short_code=""),
+                name="menu_item_short_code_once",
+            )
+        ]
 
     @property
     def separate_price(self):
@@ -142,7 +153,7 @@ class DishCostRecord(RestaurantOwnedModel):
 class ComboComponent(TimeStampedModel):
     combo = models.ForeignKey(MenuItem, on_delete=models.CASCADE, related_name="components")
     item = models.ForeignKey(MenuItem, on_delete=models.PROTECT, related_name="in_combos")
-    quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
+    quantity = models.DecimalField(max_digits=10, decimal_places=3, default=1)
 
     class Meta:
         unique_together = ("combo", "item")
@@ -150,14 +161,33 @@ class ComboComponent(TimeStampedModel):
 
 
 class MenuModifierGroup(RestaurantOwnedModel):
+    """The sizes of a dish, or a set of extras for it."""
+
+    class Kind(models.TextChoices):
+        # One is chosen, and its price is the price of the dish.
+        VARIANT = "variant", "Sizes"
+        # Each one chosen adds its price.
+        ADDON = "addon", "Add-ons"
+
+    kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.ADDON)
+    sort_order = models.PositiveSmallIntegerField(default=0)
     item = models.ForeignKey(MenuItem, on_delete=models.CASCADE, related_name="modifier_groups")
     name = models.CharField(max_length=80)
     required = models.BooleanField(default=False)
     min_select = models.PositiveSmallIntegerField(default=0)
-    max_select = models.PositiveSmallIntegerField(default=1)
+    max_select = models.PositiveSmallIntegerField(default=1)  # 0 means no limit
+
+    class Meta:
+        ordering = ["sort_order", "created_at"]
 
 
 class MenuModifierOption(RestaurantOwnedModel):
     group = models.ForeignKey(MenuModifierGroup, on_delete=models.CASCADE, related_name="options")
     name = models.CharField(max_length=80)
     price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Sizes only: how much of the dish's recipe or stock this size uses. Half a biriyani is 0.5.
+    portion = models.DecimalField(max_digits=8, decimal_places=3, default=1)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "created_at"]
