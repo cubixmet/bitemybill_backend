@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "apps.documents",
     "apps.printing",
     "apps.meal_plans",
+    "apps.whatsapp",
     "apps.audit",
     "apps.reports",
 ]
@@ -203,6 +204,7 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULE = {
     "daily-alerts": {"task": "apps.notifications.tasks.daily_alerts", "schedule": crontab(hour=9, minute=0)},
     "check-prints": {"task": "apps.notifications.tasks.check_prints", "schedule": 60},
+    "whatsapp-events": {"task": "apps.whatsapp.tasks.sweep_events", "schedule": 300},
     "push-waiting-alerts": {"task": "apps.notifications.tasks.push_waiting_alerts", "schedule": 300},
 }
 
@@ -224,6 +226,16 @@ EMAIL_USE_TLS = env("EMAIL_USE_TLS", "true").lower() in {"1", "true", "yes"}
 # Comma-separated inbox(es) for website setup/contact leads
 LEADS_NOTIFY_EMAIL = env("LEADS_NOTIFY_EMAIL", EMAIL_HOST_USER or "hello@cubixmet.com")
 OTP_EXPIRY_MINUTES = int(env("OTP_EXPIRY_MINUTES", "10") or "10")
+
+# WhatsApp, one number per restaurant (docs/whatsapp-platform.md). The app and configuration ids are public.
+# The other three are secret: without all of them nobody can connect and every webhook is refused.
+WHATSAPP_APP_ID = env("WHATSAPP_APP_ID", "1021849434037413")
+WHATSAPP_CONFIG_ID = env("WHATSAPP_CONFIG_ID", "1222136317141803")
+WHATSAPP_APP_SECRET = env("WHATSAPP_APP_SECRET", "")
+WHATSAPP_VERIFY_TOKEN = env("WHATSAPP_VERIFY_TOKEN", "")
+WHATSAPP_TOKEN_KEY = env("WHATSAPP_TOKEN_KEY", "")
+WHATSAPP_GRAPH_URL = env("WHATSAPP_GRAPH_URL", "https://graph.facebook.com")
+WHATSAPP_GRAPH_VERSION = env("WHATSAPP_GRAPH_VERSION", "v27.0")
 
 RAZORPAY_KEY_ID = env("RAZORPAY_KEY_ID")
 RAZORPAY_KEY_SECRET = env("RAZORPAY_KEY_SECRET")

@@ -66,7 +66,7 @@ def test_changes_to_a_role_take_effect_at_once(shop):
     assert person.api.get("/api/v1/orders/").status_code == 403
     mine = person.api.get("/api/v1/restaurants/").data[0]
     assert (mine["role_name"], mine["permissions"]) == ("Waiter", ["inventory:View"])
-    assert len(shop.api.get("/api/v1/restaurants/").data[0]["permissions"]) == 27 * 9
+    assert len(shop.api.get("/api/v1/restaurants/").data[0]["permissions"]) == 28 * 9
 
 
 def test_make_and_remove_a_role(shop):

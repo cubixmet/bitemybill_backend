@@ -1,5 +1,7 @@
 from django.urls import include, path
 
+from apps.whatsapp.webhooks import WebhookView
+
 urlpatterns = [
     path("auth/", include("apps.accounts.urls")),
     path("restaurants/", include("apps.restaurants.urls")),
@@ -29,5 +31,7 @@ urlpatterns = [
     path("storefront/", include("apps.orders.storefront_urls")),
     path("partner/", include("apps.restaurants.partner_urls")),
     path("admin-api/", include("apps.restaurants.admin_urls")),
+    path("whatsapp/", include("apps.whatsapp.urls")),
     path("webhooks/", include("apps.billing.webhook_urls")),
+    path("webhooks/whatsapp/", WebhookView.as_view()),
 ]

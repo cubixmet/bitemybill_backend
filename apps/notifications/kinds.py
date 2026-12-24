@@ -33,6 +33,7 @@ STAFF = {
     "customer_credit": Kind("Customers to pay you", "customers", "/dashboard/customers", "Statements due and overdue"),
     "subscription_ending": Kind("Meal plans ending", "customers", "/dashboard/meal-plans", "Ask the customer to renew"),
     "payroll_due": Kind("Salaries", "payroll", "/dashboard/payroll", "Last month is not approved or paid yet"),
+    "whatsapp": Kind("WhatsApp", "whatsapp", "/dashboard/whatsapp", "Your number stopped working or Meta sent a warning"),
     "books_problem": Kind("Accounts", "accounting", "/dashboard/accounting", "The books need a check"),
     "tasks_missed": Kind("Missed routine tasks", "todos", "/dashboard/todos", "A daily check for the day before"),
     "info": Kind("Other news"),
