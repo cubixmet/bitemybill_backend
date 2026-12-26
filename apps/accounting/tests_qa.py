@@ -68,7 +68,7 @@ def test_qa_accounting_module_in_catalog_and_scopes():
     assert "accounting" in PERMISSION_SCOPES
     assert any(c[0] == "accounting" for c in CATALOG_MODULES)
     mod = CatalogModule.objects.get(code="accounting")
-    assert mod.monthly_price == Decimal("699")
+    assert mod.monthly_price == Decimal("59")
     assert mod.group == "Finance"
     assert ROLE_GRANTS["accountant"].get("accounting")
     assert ROLE_GRANTS["manager"].get("accounting")

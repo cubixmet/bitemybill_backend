@@ -19,6 +19,7 @@ from apps.restaurants.serializers import (
     RestaurantSerializer,
     SettingsSerializer,
 )
+from apps.billing.charging import note_days
 from apps.billing.models import CatalogModule, RestaurantModule
 
 User = get_user_model()
@@ -303,6 +304,8 @@ class ModuleToggleView(APIView):
 
     def post(self, request):
         codes = request.data.get("modules") or []
+        # Before and after, so that a module counts for today if it was on at any moment.
+        note_days(request.restaurant)
         RestaurantModule.objects.filter(restaurant=request.restaurant).update(enabled=False)
         for code in codes:
             mod = CatalogModule.objects.filter(code=code).first()
@@ -311,5 +314,6 @@ class ModuleToggleView(APIView):
             link, _ = RestaurantModule.objects.get_or_create(restaurant=request.restaurant, module=mod)
             link.enabled = True
             link.save(update_fields=["enabled"])
+        note_days(request.restaurant)
         log_action(request, "modules.updated", request.restaurant, {"modules": codes})
         return self.get(request)

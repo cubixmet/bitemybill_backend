@@ -1,5 +1,6 @@
 import os
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from celery.schedules import crontab
@@ -205,6 +206,7 @@ CELERY_BEAT_SCHEDULE = {
     "daily-alerts": {"task": "apps.notifications.tasks.daily_alerts", "schedule": crontab(hour=9, minute=0)},
     "check-prints": {"task": "apps.notifications.tasks.check_prints", "schedule": 60},
     "whatsapp-events": {"task": "apps.whatsapp.tasks.sweep_events", "schedule": 300},
+    "daily-charges": {"task": "apps.billing.tasks.daily_charges", "schedule": crontab(hour=0, minute=20)},
     "push-waiting-alerts": {"task": "apps.notifications.tasks.push_waiting_alerts", "schedule": 300},
 }
 
@@ -250,6 +252,10 @@ STOREFRONT_PUBLIC_SCHEME = env("STOREFRONT_PUBLIC_SCHEME", "https")
 RAZORPAY_WEBHOOK_SECRET = env("RAZORPAY_WEBHOOK_SECRET")
 
 GRACE_MONTHS = 3
+# GST added to module prices. 0 while Cubixmet is not registered: it may not be collected before that.
+# The website says that no GST is added, so change it there too. The wallet takes no payment below the minimum.
+BILLING_GST_PERCENT = Decimal(env("BILLING_GST_PERCENT", "0"))
+MIN_TOP_UP = 199
 
 # Production hardening when DEBUG is off (override individually via env).
 if not DEBUG:

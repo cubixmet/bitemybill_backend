@@ -5,8 +5,9 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.billing.charging import charge_everyone
 from apps.billing.models import BillingCoupon, CatalogModule, SetupRequest, UsageTransaction, Wallet, WalletTransaction
-from apps.billing.services import apply_monthly_debit, apply_top_up, ensure_default_coupons, redeem_coupon
+from apps.billing.services import apply_top_up, ensure_default_coupons, redeem_coupon
 from apps.common.audit import log_action
 from apps.common.permissions import IsPlatformAdmin
 from apps.restaurants.models import Restaurant, RestaurantMembership
@@ -186,11 +187,7 @@ class AdminRunDebits(APIView):
     permission_classes = [IsPlatformAdmin]
 
     def post(self, request):
-        count = 0
-        for restaurant in Restaurant.objects.filter(is_archived=False):
-            apply_monthly_debit(restaurant)
-            count += 1
-        return Response({"ran": count})
+        return Response({"ran": charge_everyone()})
 
 
 class AdminCouponList(APIView):

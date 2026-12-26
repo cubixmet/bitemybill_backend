@@ -24,10 +24,24 @@ class RestaurantModule(TimeStampedModel):
         unique_together = ("restaurant", "module")
 
 
+class ModuleDay(TimeStampedModel):
+    """A module was on at some moment of this day, at the price of that day."""
+
+    restaurant = models.ForeignKey("restaurants.Restaurant", on_delete=models.CASCADE, related_name="module_days")
+    module = models.ForeignKey(CatalogModule, on_delete=models.PROTECT, related_name="+")
+    date = models.DateField()
+    monthly_price = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["restaurant", "module", "date"], name="uniq_module_day")]
+
+
 class Wallet(TimeStampedModel):
     restaurant = models.OneToOneField("restaurants.Restaurant", on_delete=models.CASCADE, related_name="wallet")
     balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     next_debit_date = models.DateField(null=True, blank=True)
+    # Days before this are never charged.
+    billing_from = models.DateField(null=True, blank=True)
 
 
 class WalletTransaction(TimeStampedModel):
@@ -64,6 +78,12 @@ class UsageTransaction(TimeStampedModel):
 
     restaurant = models.ForeignKey("restaurants.Restaurant", on_delete=models.CASCADE, related_name="usage_transactions")
     period = models.CharField(max_length=40)
+    # Empty on bills from before daily charging.
+    period_start = models.DateField(null=True, blank=True)
+    period_end = models.DateField(null=True, blank=True)
+    subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tax_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     total = models.DecimalField(max_digits=12, decimal_places=2)
     debited = models.DecimalField(max_digits=12, decimal_places=2)
     outstanding = models.DecimalField(max_digits=12, decimal_places=2, default=0)
@@ -71,11 +91,15 @@ class UsageTransaction(TimeStampedModel):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PAID)
     wallet_transaction = models.ForeignKey(WalletTransaction, null=True, blank=True, on_delete=models.SET_NULL)
 
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["restaurant", "period_start"], name="uniq_usage_month")]
+
 
 class UsageLine(TimeStampedModel):
     usage = models.ForeignKey(UsageTransaction, on_delete=models.CASCADE, related_name="lines")
     module = models.ForeignKey(CatalogModule, on_delete=models.PROTECT)
     label = models.CharField(max_length=120)
+    days = models.PositiveSmallIntegerField(null=True, blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
 
 

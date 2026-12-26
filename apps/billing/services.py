@@ -1,18 +1,16 @@
 from decimal import Decimal
 
-from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
 
+from apps.billing import charging
 from apps.billing.models import (
     BillingCoupon,
     CatalogModule,
     CouponRedemption,
     RestaurantModule,
-    UsageLine,
-    UsageTransaction,
     Wallet,
     WalletTransaction,
 )
@@ -58,11 +56,10 @@ def ensure_catalog_and_roles():
             code=code,
             defaults={"name": name, "group": group, "monthly_price": Decimal(price), "is_active": True},
         )
-        if not created and (mod.name != name or mod.monthly_price != Decimal(price)):
-            mod.name = name
-            mod.group = group
-            mod.monthly_price = Decimal(price)
-            mod.save(update_fields=["name", "group", "monthly_price", "updated_at"])
+        # Not the price: it changes only on purpose, in the admin or with `set_module_prices`.
+        if not created and (mod.name, mod.group) != (name, group):
+            mod.name, mod.group = name, group
+            mod.save(update_fields=["name", "group", "updated_at"])
         extra = aliases.get(code)
         if extra and not mod.aliases:
             mod.aliases = extra
@@ -225,7 +222,7 @@ def provision_restaurant(*, owner, name, restaurant_type="", address="", owner_n
         order_prefix=initials[:3] or "BB",
     )
     RestaurantSettings.objects.create(restaurant=restaurant)
-    Wallet.objects.create(restaurant=restaurant, balance=Decimal("0"))
+    Wallet.objects.create(restaurant=restaurant, balance=Decimal("0"), billing_from=timezone.localdate())
     owner_role = Role.objects.get(code="owner")
     RestaurantMembership.objects.create(user=owner, restaurant=restaurant, role=owner_role)
     Role.give_starting_set(restaurant)
@@ -281,7 +278,8 @@ def coupon_credit_amount(coupon: BillingCoupon, restaurant) -> Decimal:
         return Decimal(coupon.fixed_amount or 0)
     months = max(1, int(coupon.months or 1))
     total, _ = monthly_usage_total(restaurant)
-    return (total * months).quantize(Decimal("0.01"))
+    # With GST, or the free month would not last a month.
+    return charging.with_tax(total * months)
 
 
 @transaction.atomic
@@ -340,83 +338,17 @@ def apply_top_up(
     description=None,
     entry_type=WalletTransaction.Type.TOP_UP,
 ):
-    wallet, _ = Wallet.objects.get_or_create(restaurant=restaurant)
-    amount = Decimal(amount)
-    wallet.balance += amount
-    txs = []
-    txs.append(
-        WalletTransaction.objects.create(
-            wallet=wallet,
-            restaurant=restaurant,
-            entry_type=entry_type,
-            amount=amount,
-            balance_after=wallet.balance,
-            description=description or f"Wallet top-up via {method}",
-            method=method,
-            razorpay_payment_id=payment_id or None,
-        )
-    )
-    outstanding = restaurant.outstanding_amount
-    if outstanding > 0:
-        settled = min(wallet.balance, outstanding)
-        wallet.balance -= settled
-        restaurant.outstanding_amount = outstanding - settled
-        WalletTransaction.objects.create(
-            wallet=wallet,
-            restaurant=restaurant,
-            entry_type=WalletTransaction.Type.DUES_RECOVERY,
-            amount=-settled,
-            balance_after=wallet.balance,
-            status=WalletTransaction.Status.SUCCESS if restaurant.outstanding_amount == 0 else WalletTransaction.Status.PARTIAL,
-            description="Outstanding usage dues recovery",
-        )
-        if restaurant.outstanding_amount == 0:
-            restaurant.account_status = Restaurant.AccountStatus.ACTIVE
-            restaurant.grace_months_used = 0
-        restaurant.save(update_fields=["outstanding_amount", "account_status", "grace_months_used", "updated_at"])
-    wallet.save(update_fields=["balance", "updated_at"])
-    return wallet
-
-
-@transaction.atomic
-def apply_monthly_debit(restaurant):
-    total, lines = monthly_usage_total(restaurant)
-    wallet, _ = Wallet.objects.get_or_create(restaurant=restaurant)
-    debited = min(wallet.balance, total)
-    shortfall = total - debited
-    wallet.balance -= debited
-    restaurant.outstanding_amount += shortfall
-    if shortfall > 0:
-        restaurant.grace_months_used += 1
-        if restaurant.grace_months_used >= settings.GRACE_MONTHS:
-            restaurant.account_status = Restaurant.AccountStatus.SCHEDULED_FOR_DELETION
-        else:
-            restaurant.account_status = Restaurant.AccountStatus.PAYMENT_DUE
-    else:
-        restaurant.grace_months_used = 0
-        restaurant.account_status = Restaurant.AccountStatus.ACTIVE
-    period = timezone.now().strftime("%B %Y")
-    wtx = WalletTransaction.objects.create(
+    """Add money. Unpaid bills it covers are paid at once."""
+    wallet = charging.lock_wallet(restaurant)
+    wallet.balance += Decimal(amount)
+    WalletTransaction.objects.create(
         wallet=wallet,
         restaurant=restaurant,
-        entry_type=WalletTransaction.Type.USAGE_DEBIT,
-        amount=-debited,
+        entry_type=entry_type,
+        amount=amount,
         balance_after=wallet.balance,
-        status=WalletTransaction.Status.SUCCESS if shortfall == 0 else (WalletTransaction.Status.PARTIAL if debited else WalletTransaction.Status.FAILED),
-        description=f"{period} module usage",
+        description=description or f"Wallet top-up via {method}",
+        method=method,
+        razorpay_payment_id=payment_id or None,
     )
-    usage = UsageTransaction.objects.create(
-        restaurant=restaurant,
-        period=period,
-        total=total,
-        debited=debited,
-        outstanding=shortfall,
-        balance_after=wallet.balance,
-        status=UsageTransaction.Status.PAID if shortfall == 0 else (UsageTransaction.Status.PARTIALLY_PAID if debited else UsageTransaction.Status.UNPAID),
-        wallet_transaction=wtx,
-    )
-    for module, label, amount in lines:
-        UsageLine.objects.create(usage=usage, module=module, label=label, amount=amount)
-    wallet.save(update_fields=["balance", "updated_at"])
-    restaurant.save(update_fields=["outstanding_amount", "grace_months_used", "account_status", "updated_at"])
-    return usage
+    return charging.settle(restaurant, wallet)

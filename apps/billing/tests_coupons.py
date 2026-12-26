@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from rest_framework.test import APIClient
 
+from apps.billing.charging import with_tax
 from apps.billing.models import BillingCoupon, CouponRedemption, Wallet
 from apps.billing.services import monthly_usage_total, provision_restaurant, redeem_coupon
 
@@ -22,7 +23,7 @@ def test_welcome_coupon_credits_one_month_of_enabled():
     wallet = Wallet.objects.get(restaurant=restaurant)
     total, _ = monthly_usage_total(restaurant)
     assert total > 0
-    assert wallet.balance == total
+    assert wallet.balance == with_tax(total)
     assert CouponRedemption.objects.filter(restaurant=restaurant, coupon__code="WELCOME1MO").exists()
 
 
@@ -42,7 +43,7 @@ def test_welcome_coupon_with_selected_modules():
     assert "todos" in codes
     wallet = Wallet.objects.get(restaurant=restaurant)
     total, _ = monthly_usage_total(restaurant)
-    assert wallet.balance == total
+    assert wallet.balance == with_tax(total)
 
 
 def test_coupon_cannot_be_redeemed_twice():
@@ -147,7 +148,7 @@ def test_fulfill_setup_request_provisions_and_credits():
     assert result["created_restaurant"] is True
     wallet = Wallet.objects.get(restaurant=result["restaurant"])
     total, _ = monthly_usage_total(result["restaurant"])
-    assert wallet.balance == total
+    assert wallet.balance == with_tax(total)
     assert total > 0
 
 

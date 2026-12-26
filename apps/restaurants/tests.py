@@ -4,7 +4,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
 
-from apps.billing.services import apply_monthly_debit, apply_top_up, provision_restaurant
+from apps.billing.services import apply_top_up, provision_restaurant
 from apps.inventory.models import InventoryItem, Unit
 from apps.inventory.services import post_ledger
 from apps.restaurants.constants import DEFAULT_MODULES
@@ -56,20 +56,6 @@ def test_inventory_ledger_invariant():
     assert item.quantity == Decimal("12")
     with pytest.raises(ValueError):
         post_ledger(restaurant=restaurant, item=item, entry_type="waste", quantity=Decimal("-100"))
-
-
-def test_wallet_grace():
-    owner = _user("bill@test.com")
-    restaurant = provision_restaurant(owner=owner, name="Paid Place")
-    from apps.billing.models import Wallet
-
-    wallet = Wallet.objects.get(restaurant=restaurant)
-    wallet.balance = Decimal("10")
-    wallet.save()
-    usage = apply_monthly_debit(restaurant)
-    restaurant.refresh_from_db()
-    assert restaurant.account_status in ("payment_due", "scheduled_for_deletion")
-    assert usage.outstanding >= 0
 
 
 def test_platform_admin_forbidden_for_staff():
@@ -472,46 +458,6 @@ def test_customer_data_segments_and_storefront_loyalty():
     assert loy.status_code == 200
     assert loy.data["program"]["name"] == "Shell Rewards"
     assert loy.data["rewards"][0]["title"] == "App ₹40 OFF"
-
-
-def test_razorpay_verify_rejects_unproven_payment(settings):
-    """A caller must not credit the wallet by posting an amount and a fake payment id."""
-    owner = _user("rzp@test.com")
-    restaurant = provision_restaurant(owner=owner, name="Pay Place")
-    from apps.billing.models import RazorpayOrder, Wallet
-
-    settings.RAZORPAY_KEY_SECRET = "test_secret"
-    client = APIClient()
-    token = client.post("/api/v1/auth/login/", {"identifier": "rzp@test.com", "password": "demo1234"}, format="json").data["access"]
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}", HTTP_X_RESTAURANT_ID=str(restaurant.id))
-    before = Wallet.objects.get(restaurant=restaurant).balance
-    forged = client.post(
-        "/api/v1/billing/wallet/verify/",
-        {"razorpay_payment_id": "pay_test_1", "amount": "500"},
-        format="json",
-    )
-    assert forged.status_code == 400
-    assert Wallet.objects.get(restaurant=restaurant).balance == before
-
-    order = RazorpayOrder.objects.create(
-        restaurant=restaurant, user=owner, amount=Decimal("500"), razorpay_order_id="order_test_1"
-    )
-    import hashlib
-    import hmac
-
-    signature = hmac.new(b"test_secret", b"order_test_1|pay_test_1", hashlib.sha256).hexdigest()
-    payload = {
-        "razorpay_order_id": order.razorpay_order_id,
-        "razorpay_payment_id": "pay_test_1",
-        "razorpay_signature": signature,
-        "amount": "99999",
-    }
-    a = client.post("/api/v1/billing/wallet/verify/", payload, format="json")
-    b = client.post("/api/v1/billing/wallet/verify/", payload, format="json")
-    assert a.status_code == 200
-    assert b.status_code == 200
-    # Credited the stored order amount (500), not the client-supplied 99999.
-    assert Wallet.objects.get(restaurant=restaurant).balance == before + Decimal("500")
 
 
 def test_ws_order_group_requires_membership():

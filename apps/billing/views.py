@@ -3,7 +3,7 @@ import hashlib
 import json
 import logging
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from rest_framework import permissions, serializers, status
@@ -12,10 +12,9 @@ from rest_framework.views import APIView
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 
+from apps.billing import charging, payments
 from apps.billing.models import CatalogModule, RazorpayOrder, SetupRequest, UsageTransaction, Wallet, WalletTransaction
 from apps.billing.services import (
-    apply_monthly_debit,
-    apply_top_up,
     ensure_catalog_and_roles,
     fulfill_setup_request,
     monthly_usage_total,
@@ -183,18 +182,26 @@ class WalletView(APIView):
     permission_scope = "subscription"
 
     def get(self, request):
-        wallet, _ = Wallet.objects.get_or_create(restaurant=request.restaurant)
         total, lines = monthly_usage_total(request.restaurant)
+        now = charging.forecast(request.restaurant, total)
         txs = WalletTransaction.objects.filter(restaurant=request.restaurant)[:50]
         usage = UsageTransaction.objects.filter(restaurant=request.restaurant).prefetch_related("lines")[:24]
         return Response(
             {
-                "balance": wallet.balance,
+                "balance": now["balance"],
+                "left": now["left"],
+                "days_left": now["days_left"],
+                "next_bill": now["next_bill"],
+                "so_far": {k: now["so_far"][k] for k in ("subtotal", "tax", "total")},
+                "gst_percent": settings.BILLING_GST_PERCENT,
+                "min_top_up": settings.MIN_TOP_UP,
+                "online_payment": payments.is_ready(),
                 "status": request.restaurant.account_status,
                 "outstanding": request.restaurant.outstanding_amount,
                 "grace_months_used": request.restaurant.grace_months_used,
                 "grace_months_left": max(0, settings.GRACE_MONTHS - request.restaurant.grace_months_used),
                 "monthly_usage": total,
+                "monthly_with_tax": charging.with_tax(total),
                 "usage_lines": [{"module": m.code, "label": label, "amount": amt} for m, label, amt in lines],
                 "transactions": [
                     {
@@ -212,11 +219,16 @@ class WalletView(APIView):
                     {
                         "id": str(u.id),
                         "period": u.period,
+                        "subtotal": u.subtotal or u.total,
+                        "tax": u.tax,
+                        "tax_percent": u.tax_percent,
+                        "date": u.created_at,
+                        "balance_after": u.balance_after,
                         "total": u.total,
                         "debited": u.debited,
                         "outstanding": u.outstanding,
                         "status": u.status,
-                        "lines": [{"label": l.label, "amount": l.amount} for l in u.lines.all()],
+                        "lines": [{"label": l.label, "days": l.days, "amount": l.amount} for l in u.lines.all()],
                     }
                     for u in usage
                 ],
@@ -230,85 +242,63 @@ class WalletTopUpView(APIView):
     permission_action = "Edit"
 
     def post(self, request):
-        amount = Decimal(str(request.data.get("amount") or 0))
-        if amount <= 0:
-            return Response({"detail": "Invalid amount"}, status=400)
-        if settings.RAZORPAY_KEY_ID and settings.RAZORPAY_KEY_SECRET:
-            import razorpay
-
-            client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
-            order = client.order.create(
-                {
-                    "amount": int(amount * 100),
-                    "currency": "INR",
-                    "notes": {"restaurant_id": str(request.restaurant.id), "user_id": str(request.user.id)},
-                }
-            )
-            RazorpayOrder.objects.create(
-                restaurant=request.restaurant,
-                user=request.user,
-                amount=amount,
-                razorpay_order_id=order["id"],
-            )
-            return Response({"order_id": order["id"], "amount": amount, "key_id": settings.RAZORPAY_KEY_ID})
-        wallet = apply_top_up(request.restaurant, amount, method=request.data.get("method") or "Demo")
-        log_action(request, "wallet.credited", wallet, {"amount": str(amount)})
-        return Response({"balance": wallet.balance, "demo": True})
+        try:
+            amount = Decimal(str(request.data.get("amount") or 0)).quantize(Decimal("0.01"))
+        except InvalidOperation:
+            return Response({"detail": "Enter a valid amount"}, status=400)
+        if not amount.is_finite() or not settings.MIN_TOP_UP <= amount <= 500000:
+            return Response({"detail": f"Enter an amount from ₹{settings.MIN_TOP_UP} to ₹5,00,000"}, status=400)
+        if not payments.is_ready():
+            return Response({"detail": "Online payment is not set up yet. Contact us to add money"}, status=503)
+        order = payments.client().order.create(
+            {
+                "amount": int(amount * 100),
+                "currency": "INR",
+                "notes": {"purpose": "bitemybills_wallet", "restaurant_id": str(request.restaurant.id)},
+            }
+        )
+        RazorpayOrder.objects.create(
+            restaurant=request.restaurant, user=request.user, amount=amount, razorpay_order_id=order["id"]
+        )
+        return Response({"order_id": order["id"], "amount": amount, "key_id": settings.RAZORPAY_KEY_ID})
 
 
 class WalletVerifyView(APIView):
     permission_classes = [HasRestaurantPermission]
     permission_scope = "subscription"
+    permission_action = "Edit"
 
     def post(self, request):
-        """Credit the wallet only after a Razorpay signature matches a local order.
-
-        The client-supplied amount is ignored. The credited amount is the one stored
-        when the Razorpay order was created for this restaurant.
-        """
+        """The page says a payment was made. We believe the signature, then ask Razorpay about the money."""
         payment_id = (request.data.get("razorpay_payment_id") or "").strip()
         order_id = (request.data.get("razorpay_order_id") or "").strip()
         signature = (request.data.get("razorpay_signature") or "").strip()
         if not payment_id or not order_id or not signature:
             return Response(
-                {"detail": "razorpay_order_id, razorpay_payment_id and razorpay_signature are required"},
-                status=400,
+                {"detail": "razorpay_order_id, razorpay_payment_id and razorpay_signature are required"}, status=400
             )
-        if not settings.RAZORPAY_KEY_SECRET:
+        if not payments.is_ready():
             return Response({"detail": "Razorpay is not configured"}, status=503)
-        local = RazorpayOrder.objects.filter(
-            restaurant=request.restaurant, razorpay_order_id=order_id
-        ).first()
-        if local is None:
+        order = RazorpayOrder.objects.filter(restaurant=request.restaurant, razorpay_order_id=order_id).first()
+        if order is None:
             return Response({"detail": "Unknown payment order"}, status=400)
         expected = hmac.new(
-            settings.RAZORPAY_KEY_SECRET.encode(),
-            f"{order_id}|{payment_id}".encode(),
-            hashlib.sha256,
+            settings.RAZORPAY_KEY_SECRET.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(expected, signature):
             return Response({"detail": "Invalid payment signature"}, status=400)
-        if WalletTransaction.objects.filter(razorpay_payment_id=payment_id).exists():
-            wallet, _ = Wallet.objects.get_or_create(restaurant=request.restaurant)
-            return Response({"balance": wallet.balance, "detail": "already credited"})
-        wallet = apply_top_up(
-            request.restaurant, local.amount, method="Razorpay", payment_id=payment_id
-        )
-        local.status = "paid"
-        local.save(update_fields=["status"])
-        log_action(request, "wallet.credited", wallet, {"payment_id": payment_id, "order_id": order_id})
-        return Response({"balance": wallet.balance})
-
-
-class RunUsageView(APIView):
-    permission_classes = [HasRestaurantPermission]
-    permission_scope = "subscription"
-    permission_action = "Edit"
-
-    def post(self, request):
-        usage = apply_monthly_debit(request.restaurant)
-        log_action(request, "wallet.debited", usage, {"total": str(usage.total)})
-        return Response({"id": str(usage.id), "status": usage.status, "outstanding": usage.outstanding})
+        was_paid = order.status == "paid"
+        if not was_paid:
+            try:
+                order = payments.credit(payments.client().payment.fetch(payment_id)) or order
+            except Exception:
+                # The webhook will still credit it.
+                logger.warning("Could not ask Razorpay about payment %s", payment_id, exc_info=True)
+        wallet = Wallet.objects.get(restaurant=request.restaurant)
+        paid = order.status == "paid" and order.razorpay_order_id == order_id
+        if paid and not was_paid:
+            log_action(request, "wallet.credited", wallet, {"payment_id": payment_id, "order_id": order_id})
+        return Response({"balance": wallet.balance, "paid": paid})
 
 
 class CouponRedeemView(APIView):
@@ -354,21 +344,5 @@ class RazorpayWebhookView(APIView):
         if not hmac.compare_digest(expected, sig or ""):
             return Response(status=400)
         data = json.loads(payload.decode() or "{}")
-        entity = (data.get("payload") or {}).get("payment", {}).get("entity") or {}
-        payment_id = entity.get("id")
-        if not payment_id:
-            return Response({"ok": True})
-        if WalletTransaction.objects.filter(razorpay_payment_id=payment_id).exists():
-            return Response({"ok": True})
-        notes = entity.get("notes") or {}
-        restaurant_id = notes.get("restaurant_id")
-        if not restaurant_id:
-            return Response({"ok": True})
-        from apps.restaurants.models import Restaurant
-
-        restaurant = Restaurant.objects.filter(pk=restaurant_id).first()
-        if not restaurant:
-            return Response({"ok": True})
-        amount = Decimal(entity.get("amount", 0)) / Decimal("100")
-        apply_top_up(restaurant, amount, method="Razorpay", payment_id=payment_id)
+        payments.credit((data.get("payload") or {}).get("payment", {}).get("entity") or {})
         return Response({"ok": True})
